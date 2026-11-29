@@ -313,7 +313,7 @@ class OneCIntegration:
             await broker_manager.publish(
                 message=message,
                 routing_key=routing_key.value,
-                exchange=ExchangeName.ORDERS.value,
+                exchange=ExchangeName.FBS2_ORDERS.value,
                 persist=True,
             )
             return True

@@ -1,5 +1,6 @@
 from enum import Enum
 from dataclasses import dataclass
+from aio_pika.connection import make_url
 from faststream.rabbit import RabbitBroker, RabbitExchange, RabbitQueue, ExchangeType
 from typing import Any, Callable, Coroutine
 
@@ -8,18 +9,19 @@ from src.settings import get_settings
 
 class ExchangeName(str, Enum):
     ORDERS = "orders"
+    FBS2_ORDERS = "fbs2.orders"
 
 
 class QueueName(str, Enum):
-    DELIVERED_ORDERS = "orders.delivered.fbs.first.non-aggregated"
+    DELIVERED_ORDERS = "fbs2.orders.delivered.non-aggregated"
     MOCKED_ONEC_ORDERS = "orders.onec.mocked"
     ONEC_DEAD_LETTER = "orders.onec.dlq"
 
 
 class RoutingKey(str, Enum):
-    DELIVERED_ORDERS = "orders.delivered.fbs.first.non-aggregated"
+    DELIVERED_ORDERS = "fbs2.orders.delivered.non-aggregated"
     MOCKED_ONEC_ORDERS = "orders.onec.mocked"
-    ONEC_SHIPMENTS = "order.kiz.delivered.fbs2"
+    ONEC_SHIPMENTS = "fbs2.orders.kiz.delivered"
 
 
 @dataclass
@@ -38,7 +40,8 @@ class QueueConfig:
 
 
 EXCHANGE_CONFIGS: dict[ExchangeName, ExchangeConfig] = {
-    ExchangeName.ORDERS: ExchangeConfig(name=ExchangeName.ORDERS.value)
+    ExchangeName.ORDERS: ExchangeConfig(name=ExchangeName.ORDERS.value),
+    ExchangeName.FBS2_ORDERS: ExchangeConfig(name=ExchangeName.FBS2_ORDERS.value),
 }
 
 
