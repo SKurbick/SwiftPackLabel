@@ -1,25 +1,28 @@
 services:
   swift_pack_label:
-    build: ./SwiftPackLabel
+    build: ${FBS1_BUILD_CONTEXT:-.}
     container_name: swift_pack_label_container
     image: swift_pack_label_image
     restart: always
+    environment:
+      REDIS_HOST: fbs1-redis
+      REDIS_PORT: "6379"
     volumes:
       - excel_data:/app/src/excel_data/data
       - archives_data:/app/src/archives/data
       - images_data:/app/src/images/uploads
     depends_on:
-      - redis
+      redis:
+        condition: service_healthy
     ports:
       - "8301:8001"
     networks:
       - vector_db_default
       - start_qr_network
+      - fbs1_redis
 
   redis:
     image: redis:7-alpine
-    ports:
-      - "6379:6379"
     volumes:
       - redis_data:/data
     command: redis-server --appendonly yes --databases 16
@@ -30,9 +33,14 @@ services:
       retries: 3
     restart: unless-stopped
     networks:
-      - vector_db_default
+      fbs1_redis:
+        aliases:
+          - fbs1-redis
 
 networks:
+  fbs1_redis:
+    internal: true
+
   vector_db_default:
     external: true
 

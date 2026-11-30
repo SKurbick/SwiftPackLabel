@@ -2,7 +2,7 @@ import json
 import os
 
 from pathlib import Path
-from pydantic import SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings
 from functools import lru_cache
 from dotenv import load_dotenv
@@ -42,14 +42,12 @@ class Settings(BaseSettings):
     max_connection_lifetime: float = 3600.0  # 1 hour
     max_connection_idle_time: float = 600.0
 
-    SECRET_KEY: str = os.getenv("SECRET_KEY", "your_secret_key_here")
-    ALGORITHM: str = os.getenv("ALGORITHM", "HS256")
-    ACCESS_TOKEN_EXPIRE_MINUTES: int = os.getenv("ACCESS_TOKEN_EXPIRE_MINUTES", 30)
+    JWT_SECRET_KEY: SecretStr
+    JWT_ALGORITHM: str
+    JWT_ISSUER: str
+    JWT_ACCESS_AUDIENCE: str
+    RPC_TIMEOUT: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     ASSEMBLY_TASKS_API_KEY: SecretStr = SecretStr(os.getenv("ASSEMBLY_TASKS_API_KEY"))
-
-    INIT_SUPERUSER_USERNAME: str = os.getenv("INIT_SUPERUSER_USERNAME", "admin")
-    INIT_SUPERUSER_PASSWORD: str = os.getenv("INIT_SUPERUSER_PASSWORD", "adminpassword")
-    INIT_SUPERUSER_EMAIL: str = os.getenv("INIT_SUPERUSER_EMAIL", "admin@example.com")
 
     ONEC_HOST: str = os.getenv("ONEC_HOST","")
     ONEC_USER: str = os.getenv("ONEC_USER","")

@@ -6,7 +6,7 @@ from fastapi import FastAPI, status, Body
 from src.settings import settings
 from src.db import check_db_connected, check_db_disconnected
 from src.routes import router
-from src.auth.init_superuser import create_initial_superuser
+from src.auth.rpc import transport as auth_rpc_transport
 from src.cache import global_cache
 from src.diagnostics import current_refresh_source, diagnostics_summary_logger, event_loop_lag_monitor
 from src.internal.diagnostics_router import internal_diagnostics
@@ -59,7 +59,6 @@ app = start_application()
 async def startup() -> None:
     await check_db_connected()
     await global_cache.connect()
-    await create_initial_superuser()
     await connect_background_db()
     app.state.background_scheduler = None
     if settings.BACKGROUND_JOBS_ENABLED:
@@ -100,7 +99,9 @@ async def startup() -> None:
             logger.info("Фоновая доставка отгрузок в 1C включена")
         else:
             logger.info("Фоновая доставка отгрузок в 1C отключена")
-        await broker_manager.get_broker().start()
+        broker = broker_manager.get_broker()
+        await broker.start()
+        await auth_rpc_transport.start(await broker.connect())
     else:
         logger.info("RabbitMQ broker отключен через RABBITMQ_ENABLED=false")
 
@@ -117,7 +118,10 @@ async def shutdown() -> None:
         await asyncio.gather(*app.state.diagnostics_tasks, return_exceptions=True)
     await global_cache.disconnect()
     if settings.RABBITMQ_ENABLED:
-        await broker_manager.get_broker().stop()
+        try:
+            await auth_rpc_transport.close()
+        finally:
+            await broker_manager.get_broker().stop()
     await close_http_sessions()
     await close_background_db()
     await check_db_disconnected()

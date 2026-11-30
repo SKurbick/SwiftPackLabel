@@ -1,26 +1,22 @@
-from pydantic import BaseModel, EmailStr, Field
+from enum import StrEnum
+from typing import Annotated
 
-class UserCreate(BaseModel):
-    username: str = Field(..., min_length=3, max_length=50)
-    password: str = Field(..., min_length=6)
-    email: EmailStr = Field(...)
+from pydantic import BaseModel, Field
 
-class UserUpdate(BaseModel):
-    email: EmailStr | None = None
-    full_name: str | None = None
+
+DOMAIN_NAME = "fbs1"
+UserId = Annotated[int, Field(strict=True, gt=0, le=2_147_483_647)]
+
+
+class Fbs1Permissions(StrEnum):
+    ADMIN = f"{DOMAIN_NAME}.admin"
+
 
 class UserResponse(BaseModel):
-    id: int
+    id: UserId
     username: str
     email: str
-    full_name: str | None = None
-    is_superuser: bool = False
+    full_name: str | None
+    is_superuser: bool
     fbs_stock_zero_approve: bool
-
-class TokenResponse(BaseModel):
-    access_token: str
-    token_type: str
-    user_id: int
-    username: str
-    is_superuser: bool = False
-    fbs_stock_zero_approve: bool
+    permissions: list[Fbs1Permissions]

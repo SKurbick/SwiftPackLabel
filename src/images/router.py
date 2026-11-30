@@ -3,7 +3,7 @@ from fastapi.responses import Response
 from pathlib import Path
 import urllib.parse
 
-from src.auth.dependencies import get_current_user,get_current_superuser
+from src.auth.dependencies import get_current_admin, get_current_user
 from src.images.service import ImageService
 from src.images.schema import ImageUploadResponse, ImageInfoResponse, ImageDeleteResponse, ImageListResponse
 from src.logger import app_logger as logger
@@ -84,7 +84,7 @@ async def upload_image(
 @images.get("/{filename}", status_code=status.HTTP_200_OK)
 async def get_image(
     filename: str,
-    user: dict = Depends(get_current_superuser)
+    user: dict = Depends(get_current_admin)
 ) -> Response:
     """
     Получение изображения по имени файла.
@@ -152,7 +152,7 @@ async def get_image(
 @images.get("/{filename}/info", response_model=ImageInfoResponse, status_code=status.HTTP_200_OK)
 async def get_image_info(
     filename: str,
-    user: dict = Depends(get_current_superuser)
+    user: dict = Depends(get_current_admin)
 ) -> ImageInfoResponse:
     """
     Получение информации об изображении.
@@ -191,7 +191,7 @@ async def get_image_info(
 @images.delete("/{filename}", response_model=ImageDeleteResponse, status_code=status.HTTP_200_OK)
 async def delete_image(
     filename: str,
-    user: dict = Depends(get_current_superuser)
+    user: dict = Depends(get_current_admin)
 ) -> ImageDeleteResponse:
     """
     Удаление изображения.
@@ -233,7 +233,7 @@ async def delete_image(
 
 @images.get("/", response_model=ImageListResponse, status_code=status.HTTP_200_OK)
 async def list_images(
-    user: dict = Depends(get_current_superuser)
+    user: dict = Depends(get_current_admin)
 ) -> ImageListResponse:
     """
     Получение списка всех изображений.
