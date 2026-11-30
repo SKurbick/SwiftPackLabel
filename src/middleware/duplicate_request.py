@@ -12,6 +12,7 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send, Message
 from src.cache.global_cache import global_cache
 from src.logger import app_logger as logger
+from src.settings import settings
 import hashlib
 import json
 import time
@@ -174,7 +175,7 @@ class DuplicateRequestMiddleware:
         path = scope.get("path", "")
         path_hash = hashlib.md5(path.encode()).hexdigest()[:8]
 
-        # 2. User hash (из Bearer token)
+        # 2. User hash (из access-токена)
         user_hash = self._extract_user_identifier(scope)
 
         # 3. Body hash (с исключением динамических полей)
@@ -184,13 +185,17 @@ class DuplicateRequestMiddleware:
 
     def _extract_user_identifier(self, scope: Scope) -> str:
         """
-        Извлекает идентификатор пользователя из Authorization header.
+        Извлекает идентификатор пользователя из заголовка или cookie.
         """
         headers = dict(scope.get("headers", []))
         auth_header = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
 
-        if auth_header.startswith("Bearer "):
+        if auth_header.lower().startswith("bearer ") and auth_header[7:]:
             token = auth_header[7:]
+            return hashlib.md5(token.encode()).hexdigest()[:12]
+
+        token = Request(scope).cookies.get(settings.AUTH_ACCESS_COOKIE_NAME)
+        if token:
             return hashlib.md5(token.encode()).hexdigest()[:12]
 
         # Fallback: IP + User-Agent

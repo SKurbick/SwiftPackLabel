@@ -2,7 +2,7 @@ import time
 from typing import Annotated, Literal
 from uuid import UUID
 
-from fastapi import Depends, HTTPException, status
+from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from jose import JWTError, jwt
 from pydantic import BaseModel, Field, StrictStr, TypeAdapter
@@ -19,6 +19,7 @@ _required_jwt_claims = (
 )
 _user_id = TypeAdapter(UserId)
 NumericDate = Annotated[float, Field(strict=True, allow_inf_nan=False)]
+_SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
 class AccessTokenClaims(BaseModel):
@@ -62,10 +63,27 @@ def _disabled() -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled")
 
 
+def _get_cookie_token(request: Request) -> str | None:
+    token = request.cookies.get(settings.AUTH_ACCESS_COOKIE_NAME)
+    if not token or request.method in _SAFE_METHODS:
+        return token
+
+    origin = request.headers.get("origin")
+    # Заголовок браузера сохраняет исходный сайт при проксировании.
+    if origin != "null" and request.headers.get("sec-fetch-site") == "same-origin":
+        return token
+
+    if origin == f"{request.url.scheme}://{request.url.netloc}" or origin in settings.cors_origins:
+        return token
+    raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Untrusted request origin")
+
+
 async def get_user_access(
+    request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> UserAccess:
-    if credentials is None:
+    access_token = credentials.credentials if credentials is not None else _get_cookie_token(request)
+    if not access_token:
         raise _unauthenticated()
     key = settings.JWT_SECRET_KEY
     if not key or not settings.JWT_ISSUER or not settings.JWT_ACCESS_AUDIENCE:
@@ -73,7 +91,7 @@ async def get_user_access(
 
     try:
         payload = jwt.decode(
-            credentials.credentials,
+            access_token,
             key.get_secret_value(),
             algorithms=[settings.JWT_ALGORITHM],
             issuer=settings.JWT_ISSUER,

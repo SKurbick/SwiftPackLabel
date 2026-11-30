@@ -46,6 +46,8 @@ class Settings(BaseSettings):
     JWT_ALGORITHM: str
     JWT_ISSUER: str
     JWT_ACCESS_AUDIENCE: str
+    AUTH_ACCESS_COOKIE_NAME: str = "auth_token"
+    CORS_ALLOW_ORIGINS: str = ""
     RPC_TIMEOUT: float = Field(default=5.0, gt=0, allow_inf_nan=False)
     ASSEMBLY_TASKS_API_KEY: SecretStr = SecretStr(os.getenv("ASSEMBLY_TASKS_API_KEY"))
 
@@ -135,6 +137,11 @@ class Settings(BaseSettings):
     DIAGNOSTICS_EVENT_LOOP_LAG_CRITICAL_MS: int = int(os.getenv("DIAGNOSTICS_EVENT_LOOP_LAG_CRITICAL_MS", 3000))
     DIAGNOSTICS_NO_EXTERNAL_CHECKS: bool = os.getenv("DIAGNOSTICS_NO_EXTERNAL_CHECKS", "false").lower() in ("1", "true", "yes", "on")
     INTERNAL_DIAGNOSTICS_TOKEN: str = os.getenv("INTERNAL_DIAGNOSTICS_TOKEN", "")
+
+    @property
+    def cors_origins(self) -> list[str]:
+        origins = (origin.strip().rstrip("/") for origin in self.CORS_ALLOW_ORIGINS.split(","))
+        return [origin for origin in origins if origin.startswith(("http://", "https://"))]
 
 @lru_cache()
 def get_settings() -> Settings:

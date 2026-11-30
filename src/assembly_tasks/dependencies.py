@@ -1,6 +1,6 @@
 from secrets import compare_digest
 
-from fastapi import Depends, Security
+from fastapi import Depends, Request, Security
 from fastapi.security import APIKeyHeader, HTTPAuthorizationCredentials
 
 from src.auth.dependencies import bearer_scheme, get_user_access
@@ -16,6 +16,7 @@ assembly_tasks_api_key = APIKeyHeader(
 
 
 async def authorize_assembly_tasks(
+    request: Request,
     api_key: str | None = Security(assembly_tasks_api_key),
     credentials: HTTPAuthorizationCredentials | None = Depends(bearer_scheme),
 ) -> None:
@@ -23,4 +24,4 @@ async def authorize_assembly_tasks(
     expected_key = settings.ASSEMBLY_TASKS_API_KEY.get_secret_value()
     if expected_key and api_key and compare_digest(api_key.encode("utf-8"), expected_key.encode("utf-8")):
         return
-    await get_user_access(credentials)
+    await get_user_access(request, credentials)
