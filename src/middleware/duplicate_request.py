@@ -185,16 +185,14 @@ class DuplicateRequestMiddleware:
 
     def _extract_user_identifier(self, scope: Scope) -> str:
         """
-        Извлекает идентификатор пользователя из заголовка или cookie.
+        Извлекает идентификатор пользователя из cookie или заголовка.
         """
         headers = dict(scope.get("headers", []))
         auth_header = headers.get(b"authorization", b"").decode("utf-8", errors="ignore")
 
-        if auth_header.lower().startswith("bearer ") and auth_header[7:]:
-            token = auth_header[7:]
-            return hashlib.md5(token.encode()).hexdigest()[:12]
-
         token = Request(scope).cookies.get(settings.AUTH_ACCESS_COOKIE_NAME)
+        if not token and auth_header.lower().startswith("bearer "):
+            token = auth_header[7:]
         if token:
             return hashlib.md5(token.encode()).hexdigest()[:12]
 

@@ -4,26 +4,28 @@ from uuid import UUID
 
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from jose import JWTError, jwt
-from pydantic import BaseModel, Field, StrictStr, TypeAdapter
+from jose import jwt
+from jose.exceptions import ExpiredSignatureError, JOSEError, JWTClaimsError
+from pydantic import BaseModel, Field, StrictStr, TypeAdapter, ValidationError
 
 from src.auth import rpc
 from src.auth.rpc_models import UserAccess
 from src.auth.schema import Fbs1Permissions, UserId, UserResponse
+from src.diagnostics import diagnostics
 from src.settings import settings
 
 
 bearer_scheme = HTTPBearer(auto_error=False)
-_required_jwt_claims = (
-    "exp", "iss", "sub", "aud", "iat", "jti", "sid", "auth_time", "token_type", "authz_version",
-)
 _user_id = TypeAdapter(UserId)
 NumericDate = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 _SAFE_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "TRACE"})
 
 
 class AccessTokenClaims(BaseModel):
+    iss: StrictStr
     sub: StrictStr
+    aud: StrictStr | list[StrictStr]
+    jti: StrictStr
     user_id: UserId | None = None
     auth_schema_version: Literal[2, 3] = 2
     token_type: Literal["access"]
@@ -44,7 +46,10 @@ class AccessTokenClaims(BaseModel):
         return subject
 
 
-def _unauthenticated() -> HTTPException:
+def _unauthenticated(reason: str, **fields: object) -> HTTPException:
+    diagnostics.record_event(
+        "AUTH_REJECTED", level="warning", message="Запрос авторизации отклонён", reason=reason, **fields,
+    )
     return HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Invalid authentication credentials or token",
@@ -63,18 +68,17 @@ def _disabled() -> HTTPException:
     return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="User account is disabled")
 
 
-def _get_cookie_token(request: Request) -> str | None:
-    token = request.cookies.get(settings.AUTH_ACCESS_COOKIE_NAME)
-    if not token or request.method in _SAFE_METHODS:
-        return token
+def _check_cookie_origin(request: Request) -> None:
+    if request.method in _SAFE_METHODS:
+        return
 
     origin = request.headers.get("origin")
     # Заголовок браузера сохраняет исходный сайт при проксировании.
     if origin != "null" and request.headers.get("sec-fetch-site") == "same-origin":
-        return token
+        return
 
     if origin == f"{request.url.scheme}://{request.url.netloc}" or origin in settings.cors_origins:
-        return token
+        return
     raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Untrusted request origin")
 
 
@@ -82,11 +86,18 @@ async def get_user_access(
     request: Request,
     credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(bearer_scheme)],
 ) -> UserAccess:
-    access_token = credentials.credentials if credentials is not None else _get_cookie_token(request)
-    if not access_token:
-        raise _unauthenticated()
+    access_token = request.cookies.get(settings.AUTH_ACCESS_COOKIE_NAME)
+    if access_token:
+        _check_cookie_origin(request)
+    elif credentials is not None:
+        access_token = credentials.credentials
+    else:
+        raise _unauthenticated("missing_token")
+
     key = settings.JWT_SECRET_KEY
-    if not key or not settings.JWT_ISSUER or not settings.JWT_ACCESS_AUDIENCE:
+    audiences = (value.strip().rstrip("/") for value in settings.JWT_ACCESS_AUDIENCE.split(","))
+    allowed_audiences = {audience for audience in audiences if audience}
+    if not key or not settings.JWT_ISSUER or not allowed_audiences:
         raise _auth_unavailable()
 
     try:
@@ -94,16 +105,33 @@ async def get_user_access(
             access_token,
             key.get_secret_value(),
             algorithms=[settings.JWT_ALGORITHM],
-            issuer=settings.JWT_ISSUER,
-            audience=settings.JWT_ACCESS_AUDIENCE,
-            options={f"require_{claim}": True for claim in _required_jwt_claims},
+            options={"verify_iss": False, "verify_aud": False},
         )
         token = AccessTokenClaims.model_validate(payload)
-        if not token.iat <= time.time() < token.exp:
-            raise ValueError("Token is outside its validity period")
+    except ExpiredSignatureError as error:
+        raise _unauthenticated("expired_token") from error
+    except ValidationError as error:
+        fields = sorted({str(item["loc"][0]) for item in error.errors(include_input=False) if item["loc"]})
+        raise _unauthenticated("invalid_token_claims", fields=fields) from error
+    except JWTClaimsError as error:
+        raise _unauthenticated("invalid_token_claims") from error
+    except (JOSEError, ValueError, TypeError, OverflowError) as error:
+        raise _unauthenticated("invalid_jwt") from error
+
+    if token.iss != settings.JWT_ISSUER:
+        raise _unauthenticated("invalid_issuer")
+    token_audiences = [token.aud] if isinstance(token.aud, str) else token.aud
+    if allowed_audiences.isdisjoint(token_audiences):
+        raise _unauthenticated("invalid_audience")
+    now = time.time()
+    if token.iat > now:
+        raise _unauthenticated("token_not_yet_valid")
+    if token.exp <= now:
+        raise _unauthenticated("expired_token")
+    try:
         subject = token.subject()
-    except (JWTError, ValueError, TypeError, OverflowError) as error:
-        raise _unauthenticated() from error
+    except ValueError as error:
+        raise _unauthenticated("invalid_subject") from error
 
     try:
         access = await rpc.get_user_access(subject)
@@ -111,7 +139,7 @@ async def get_user_access(
         raise _auth_unavailable() from error
 
     if access is None:
-        raise _unauthenticated()
+        raise _unauthenticated("user_access_not_found")
     if access.disabled:
         raise _disabled()
     if access.authz_version < token.authz_version:
@@ -126,7 +154,7 @@ async def get_current_user(access: Annotated[UserAccess, Depends(get_user_access
         raise _auth_unavailable() from error
 
     if profile is None:
-        raise _unauthenticated()
+        raise _unauthenticated("user_profile_not_found")
     if profile.disabled:
         raise _disabled()
     return UserResponse(
