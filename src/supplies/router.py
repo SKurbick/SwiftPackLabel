@@ -5,7 +5,7 @@ from starlette.responses import StreamingResponse, JSONResponse
 from fastapi import APIRouter, Depends, Body, status, HTTPException, Path, Query
 
 from src.logger import app_logger as logger
-from src.auth.dependencies import get_current_user
+from src.auth.dependencies import get_current_user, get_user_access
 from src.supplies.schema import SupplyIdResponseSchema, SupplyIdBodySchema, WildFilterRequest, DeliverySupplyInfo, \
     SupplyIdWithShippedBodySchema, MoveOrdersRequest, MoveOrdersResponse, SupplyBarcodeListRequest, \
     FictitiousDeliveryRequest, FictitiousDeliveryResponse, FictitiousShipmentRequest, \
@@ -30,12 +30,14 @@ async def _get_cached_supplies(hanging_only: bool, is_delivery: bool, db: Databa
     return await SuppliesService(db).get_list_supplies(hanging_only=hanging_only, is_delivery=is_delivery)
 
 
-@supply.get("/", response_model=SupplyIdResponseSchema, status_code=status.HTTP_200_OK)
+@supply.get(
+    "/", response_model=SupplyIdResponseSchema, status_code=status.HTTP_200_OK,
+    dependencies=[Depends(get_user_access)],
+)
 async def get_supplies(
         hanging_only: bool = False,
         is_delivery: bool = False,
         db: DatabaseManager = Depends(get_db_connection),
-        user: dict = Depends(get_current_user)
 ) -> SupplyIdResponseSchema:
     """Получить список поставок с фильтрацией по висячим и доставке."""
     snapshot = await _get_cached_supplies(hanging_only, is_delivery, db)

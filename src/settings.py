@@ -49,6 +49,7 @@ class Settings(BaseSettings):
     AUTH_ACCESS_COOKIE_NAME: str = "auth_token"
     CORS_ALLOW_ORIGINS: str = ""
     RPC_TIMEOUT: float = Field(default=5.0, gt=0, allow_inf_nan=False)
+    AUTH_ACCESS_CACHE_TTL_SEC: int = Field(default=60)
     ASSEMBLY_TASKS_API_KEY: SecretStr = SecretStr(os.getenv("ASSEMBLY_TASKS_API_KEY"))
 
     ONEC_HOST: str = os.getenv("ONEC_HOST","")

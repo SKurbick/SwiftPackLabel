@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import AsyncExitStack
+
 import redis.asyncio as redis
 
 from starlette.middleware.cors import CORSMiddleware
@@ -6,7 +8,9 @@ from fastapi import FastAPI, status, Body
 from src.settings import settings
 from src.db import check_db_connected, check_db_disconnected
 from src.routes import router
-from src.auth.rpc import transport as auth_rpc_transport
+from src.auth.access_cache import UserAccessCache
+from src.auth.access_events import subscribe_access_changes
+from src.auth.rpc import AuthRpcClient
 from src.cache import global_cache
 from src.diagnostics import current_refresh_source, diagnostics_summary_logger, event_loop_lag_monitor
 from src.internal.diagnostics_router import internal_diagnostics
@@ -99,9 +103,21 @@ async def startup() -> None:
             logger.info("Фоновая доставка отгрузок в 1C включена")
         else:
             logger.info("Фоновая доставка отгрузок в 1C отключена")
-        broker = broker_manager.get_broker()
-        await broker.start()
-        await auth_rpc_transport.start(await broker.connect())
+        async with AsyncExitStack() as brokers:
+            broker = broker_manager.get_broker()
+            brokers.push_async_callback(broker.stop)
+            await broker.start()
+
+            auth_broker = broker_manager.create_broker()
+            brokers.push_async_callback(auth_broker.stop)
+            access_cache = None
+            if global_cache.redis_client is not None and settings.AUTH_ACCESS_CACHE_TTL_SEC:
+                access_cache = UserAccessCache(global_cache.redis_client, settings.AUTH_ACCESS_CACHE_TTL_SEC)
+                subscribe_access_changes(auth_broker, access_cache)
+            await auth_broker.start()
+            app.state.auth_access_cache = access_cache
+            app.state.auth_access_rpc = AuthRpcClient(auth_broker)
+            app.state.rabbit_resources = brokers.pop_all()
     else:
         logger.info("RabbitMQ broker отключен через RABBITMQ_ENABLED=false")
 
@@ -116,12 +132,13 @@ async def shutdown() -> None:
             task.cancel()
     if getattr(app.state, "diagnostics_tasks", []):
         await asyncio.gather(*app.state.diagnostics_tasks, return_exceptions=True)
+    rabbit_resources = getattr(app.state, "rabbit_resources", None)
+    if rabbit_resources is not None:
+        app.state.auth_access_rpc = None
+        app.state.auth_access_cache = None
+        app.state.rabbit_resources = None
+        await rabbit_resources.aclose()
     await global_cache.disconnect()
-    if settings.RABBITMQ_ENABLED:
-        try:
-            await auth_rpc_transport.close()
-        finally:
-            await broker_manager.get_broker().stop()
     await close_http_sessions()
     await close_background_db()
     await check_db_disconnected()

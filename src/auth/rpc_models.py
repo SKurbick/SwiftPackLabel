@@ -1,10 +1,10 @@
 from datetime import datetime
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID
 
 from pydantic import BaseModel, Field, StrictBool, model_validator
 
-from src.auth.schema import Fbs1Permissions, UserId
+from src.auth.schema import DOMAIN_NAME, Fbs1Permissions, UserId
 
 
 class UserIdentity(BaseModel):
@@ -21,7 +21,7 @@ class UserIdentity(BaseModel):
 
 class UserAccess(UserIdentity):
     authz_version: Annotated[int, Field(strict=True, ge=0)]
-    permissions: list[str]
+    permissions: list[Annotated[str, Field(strict=True, pattern=rf"^{DOMAIN_NAME}\..+")]]
 
     @property
     def is_admin(self) -> bool:
@@ -52,3 +52,8 @@ class RpcResponse[User: UserIdentity](BaseModel):
         if (self.data is None) == (self.error is None):
             raise ValueError("RPC response must contain either data or error")
         return self
+
+
+class UserAccessChangedPayload(BaseModel):
+    schema_version: Literal[1]
+    data: _UsersPage[UserAccess]
