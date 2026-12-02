@@ -65,8 +65,10 @@ class BrokerManager:
     def __init__(self, host: str, port: int, user: str, password: str, vhost: str):
         if getattr(self, "_initialized", False):
             return
-        self._url: str = f"amqp://{user}:{password}@{host}:{port}/{vhost}"
-        self._broker = RabbitBroker(url=self._url)
+        self._url = make_url(
+            host=host, port=port, login=user, password=password, virtualhost=vhost,
+        )
+        self._broker = self.create_broker()
         self.exchanges: dict[ExchangeName, RabbitExchange] = {
             exchange: RabbitExchange(name=config.name, type=config.type, durable=config.durable)
             for exchange, config in EXCHANGE_CONFIGS.items()
@@ -90,6 +92,9 @@ class BrokerManager:
 
     def get_broker(self):
         return self._broker
+
+    def create_broker(self) -> RabbitBroker:
+        return RabbitBroker(url=self._url)
 
     def _get_exchange(self, name: ExchangeName) -> RabbitExchange:
         return self.exchanges[name]
