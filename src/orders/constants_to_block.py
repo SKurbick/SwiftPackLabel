@@ -327,5 +327,8 @@ BLOCKED_WILDS = {
     "wild1565",
     "wild1608",
     "wild1668",
-    "wild1851"
+    "wild1851",
+    "wild2564",
+    "wild2565",
+    "wild2563"
 }
