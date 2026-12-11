@@ -98,6 +98,7 @@ class Settings(BaseSettings):
     SHIPPED_GOODS_API_URL: str = os.getenv("SHIPPED_GOODS_API_URL", "http://1c_routing_api:8002/api/shipment_of_goods/add_shipped_goods")
 
     #RABBIT
+    RABBIT_SCHEME: str = os.getenv("RABBIT_SCHEME", "amqp")
     RABBITMQ_HOST: str = os.getenv("RABBITMQ_HOST", "localhost")
     RABBITMQ_PORT: int = int(os.getenv("RABBITMQ_PORT", 5672))
     RABBITMQ_USER: str = os.getenv("RABBITMQ_USER", "guest")

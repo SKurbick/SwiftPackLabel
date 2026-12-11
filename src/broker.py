@@ -67,6 +67,7 @@ class BrokerManager:
             return
         self._url = make_url(
             host=host, port=port, login=user, password=password, virtualhost=vhost,
+            ssl=get_settings().RABBIT_SCHEME == "amqps",
         )
         self._broker = self.create_broker()
         self.exchanges: dict[ExchangeName, RabbitExchange] = {
