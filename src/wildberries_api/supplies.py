@@ -119,7 +119,10 @@ class Supplies(Account):
         3. Fallback на WB API для отсутствующих в БД
         """
         order_ids = await self.get_supply_order_ids(supply_id)
+        return await self.get_supply_order_details(supply_id, order_ids, db=db)
 
+    async def get_supply_order_details(self, supply_id: str, order_ids: list[int], db=None):
+        """Загружает детали для уже полученных ID без повторного запроса состава."""
         if not order_ids:
             logger.info(f"Поставка {supply_id} пуста (нет заказов), account {self.account}")
             return {self.account: {supply_id: {"orders": []}}}

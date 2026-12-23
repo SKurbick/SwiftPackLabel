@@ -354,8 +354,8 @@ class SuppliesService:
                 else:
                     result[order.local_vendor_code].append(self.format_data_to_result(supply, order, name_and_photo))
         # self._change_category_name(result)
-        data = {k: sorted(v, key=lambda x: (x.get('createdAt', ''), x.get('id',
-                                                                          0)), reverse=True) for k, v in result.items()}
+        data = {k: sorted(v, key=lambda x: (x.get('createdAt') or '', x.get('id', 0)), reverse=True)
+                for k, v in result.items()}
         return dict(sorted(data.items(), key=lambda x: (min(item['subject_name']
                                                             for item in x[1]), min(item.get('id', 0) for item in x[1]),
                                                         x[0])))
@@ -1364,14 +1364,45 @@ class SuppliesService:
 
     async def check_current_orders(self, supply_ids: SupplyIdBodySchema, allow_partial: bool = False):
         logger.info("Проверка поставок на соответствие наличия заказов (сверка заказов по поставкам)")
-        tasks: List = [
-            Supplies(
-                supply.account, get_wb_tokens()[supply.account]
-            ).get_supply_orders(supply.supply_id, db=self.db)
-            for supply in supply_ids.supplies
-        ]
+        tokens = get_wb_tokens()
+        max_attempts = 3
+        retry_delay = 2
+
+        async def check_supply(supply: SupplyId, attempt: int) -> dict | None:
+            client = Supplies(supply.account, tokens[supply.account])
+            requested = {order.order_id for order in supply.orders}
+            actual = set(await client.get_supply_order_ids(supply.supply_id))
+            diff = requested - actual if allow_partial else requested ^ actual
+            if not diff:
+                return await client.get_supply_order_details(supply.supply_id, list(requested), db=self.db)
+            if attempt < max_attempts:
+                logger.warning(
+                    f"Сверка {supply.supply_id} ({supply.account}), попытка {attempt}/{max_attempts}: "
+                    f"в запросе {len(requested)}, в WB {len(actual)}, повтор через {retry_delay} с"
+                )
+                return None
+
+            self._log_orders_mismatch(supply, requested, actual)
+            if allow_partial:
+                detail = (f'Заказы {diff} не найдены в поставке {supply.supply_id} '
+                          f'в кабинете {supply.account}')
+            else:
+                detail = (f'Есть различия между поставками {diff} в кабинете {supply.account}'
+                          f' Номер поставки : {supply.supply_id}')
+            raise HTTPException(status_code=409, detail=detail)
+
+        pending = supply_ids.supplies
+        results = []
         try:
-            result: Dict[str, Dict] = self.group_result(await asyncio.gather(*tasks))
+            for attempt in range(1, max_attempts + 1):
+                # WB может временно вернуть неполный состав. Пауза общая для всех расхождений.
+                if attempt > 1:
+                    await asyncio.sleep(retry_delay)
+                batch = await asyncio.gather(*(check_supply(supply, attempt) for supply in pending))
+                results.extend(result for result in batch if result is not None)
+                pending = [supply for supply, result in zip(pending, batch) if result is None]
+                if not pending:
+                    break
         except ExternalApiError as error:
             # Без этой ветки сбой WB выглядел как расхождение состава поставки:
             # состав приезжал пустым и сверка ругалась на «различия»
@@ -1380,29 +1411,7 @@ class SuppliesService:
                 status_code=502,
                 detail=f"Не удалось получить состав поставок из WB: {error}. Повторите попытку."
             )
-        self._enrich_orders_with_created_at(supply_ids, result)
-
-        for supply in supply_ids.supplies:
-            supply_orders: Set[int] = {order.order_id for order in supply.orders}
-            check_orders: Set[int] = {order.get("id") for order in
-                                      result[supply.account][supply.supply_id].get("orders", [])}
-
-            if allow_partial:
-                # Для частичной отгрузки: проверяем, что заказы из запроса существуют в поставке
-                missing_orders = supply_orders - check_orders
-                if missing_orders:
-                    self._log_orders_mismatch(supply, supply_orders, check_orders)
-                    raise HTTPException(status_code=409,
-                                        detail=f'Заказы {missing_orders} не найдены в поставке {supply.supply_id} '
-                                               f'в кабинете {supply.account}')
-            else:
-                # Для полной печати: проверяем точное соответствие (текущая логика)
-                diff: Set[int] = supply_orders.symmetric_difference(check_orders)
-                if diff:
-                    self._log_orders_mismatch(supply, supply_orders, check_orders)
-                    raise HTTPException(status_code=409,
-                                        detail=f'Есть различия между поставками {diff} в кабинете {supply.account}'
-                                               f' Номер поставки : {supply.supply_id}')
+        self._enrich_orders_with_created_at(supply_ids, self.group_result(results))
 
     @staticmethod
     def _log_orders_mismatch(supply, requested: Set[int], actual: Set[int]) -> None:
