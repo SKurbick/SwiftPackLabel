@@ -1365,8 +1365,8 @@ class SuppliesService:
     async def check_current_orders(self, supply_ids: SupplyIdBodySchema, allow_partial: bool = False):
         logger.info("Проверка поставок на соответствие наличия заказов (сверка заказов по поставкам)")
         tokens = get_wb_tokens()
-        max_attempts = 3
-        retry_delay = 2
+        retry_delays = (2, 2)
+        empty_retry_delays = retry_delays + (3, 5, 8, 10)
 
         async def check_supply(supply: SupplyId, attempt: int) -> dict | None:
             client = Supplies(supply.account, tokens[supply.account])
@@ -1374,11 +1374,17 @@ class SuppliesService:
             actual = set(await client.get_supply_order_ids(supply.supply_id))
             diff = requested - actual if allow_partial else requested ^ actual
             if not diff:
+                if attempt > 1:
+                    logger.info(
+                        f"Состав {supply.supply_id} ({supply.account}) подтверждён "
+                        f"на попытке {attempt}, заказов в WB: {len(actual)}"
+                    )
                 return await client.get_supply_order_details(supply.supply_id, list(requested), db=self.db)
-            if attempt < max_attempts:
+            delays = empty_retry_delays if not actual else retry_delays
+            if attempt <= len(delays):
                 logger.warning(
-                    f"Сверка {supply.supply_id} ({supply.account}), попытка {attempt}/{max_attempts}: "
-                    f"в запросе {len(requested)}, в WB {len(actual)}, повтор через {retry_delay} с"
+                    f"Сверка {supply.supply_id} ({supply.account}), попытка {attempt}: "
+                    f"в запросе {len(requested)}, в WB {len(actual)}, повтор через {delays[attempt - 1]} с"
                 )
                 return None
 
@@ -1394,10 +1400,9 @@ class SuppliesService:
         pending = supply_ids.supplies
         results = []
         try:
-            for attempt in range(1, max_attempts + 1):
-                # WB может временно вернуть неполный состав. Пауза общая для всех расхождений.
-                if attempt > 1:
-                    await asyncio.sleep(retry_delay)
+            for attempt, delay in enumerate((0, *empty_retry_delays), start=1):
+                if delay:
+                    await asyncio.sleep(delay)
                 batch = await asyncio.gather(*(check_supply(supply, attempt) for supply in pending))
                 results.extend(result for result in batch if result is not None)
                 pending = [supply for supply, result in zip(pending, batch) if result is None]
