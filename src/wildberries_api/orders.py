@@ -1,9 +1,14 @@
 import asyncio
 import json
+import time
+from typing import Dict, Iterable, Optional, Set
 from src.logger import app_logger as logger
 from src.users.account import Account
-from src.response import parse_json
+from src.response import ensure_response, parse_json
 
+DAY_SEC = 24 * 60 * 60
+
+ORDERS_LOOKUP_DAYS = (2, 7, 30)
 
 
 class Orders(Account):
@@ -27,8 +32,6 @@ class Orders(Account):
         :param order_id: ID сборочного задания
         :return: True если можно добавить, False если нельзя
         """
-        self.async_client.retries = 90
-        self.async_client.delay = 61
         try:
             # Получаем статус заказа
             orders_response = await self.get_orders_statuses([order_id])
@@ -54,7 +57,11 @@ class Orders(Account):
             logger.error(f"Ошибка проверки статуса заказа {order_id}: {e}")
             return False
 
-    async def can_add_to_supply_batch(self, order_ids: list[int]) -> dict[int, dict[str, any]]:
+    async def can_add_to_supply_batch(
+            self,
+            order_ids: list[int],
+            allowed_statuses: tuple[str, ...] = ("new", "confirm"),
+    ) -> dict[int, dict[str, any]]:
         """
         Проверяет можно ли добавить список заказов в поставку (batch проверка).
 
@@ -75,16 +82,12 @@ class Orders(Account):
                 f"Получено: {len(order_ids)}. Используйте батчинг."
             )
 
-        self.async_client.retries = 90
-        self.async_client.delay = 61
-
         try:
             # Получаем статусы всех заказов одним запросом (WB API поддерживает до 1000 заказов)
             orders_response = await self.get_orders_statuses(order_ids)
             orders_data = orders_response.get("orders", [])
 
             result = {}
-            allowed_statuses = ["new", "confirm"]
 
             # Обрабатываем полученные статусы
             for order in orders_data:
@@ -184,34 +187,74 @@ class Orders(Account):
 
         return result
 
-    async def get_new_orders(self):
-        """Gets new orders from WB API."""
+    async def _collect_paginated_orders(self, url: str, description: str,
+                                        extra_params: Optional[Dict[str, int]] = None,
+                                        stop_when_found: Optional[Set[int]] = None) -> list:
+        """Постранично забирает заказы по указанному URL."""
         orders = []
         next_value = 0
+        seen_cursors = set()
+        pending = set(stop_when_found) if stop_when_found else None
         while True:
-            params = {"limit": 1000, "next": next_value}
-            response = await self.async_client.get(f"{self.url}/new", params=params, headers=self.headers)
-            data = parse_json(response)
-            orders.extend(data.get("orders", []))
+            params = {"limit": 1000, "next": next_value, **(extra_params or {})}
+            response = await self.async_client.get(url, params=params, headers=self.headers)
+            data = parse_json(ensure_response(response, f"{description} ({self.account})"))
+            page = data.get("orders") or []
+            orders.extend(page)
+
             next_value = data.get("next")
-            logger.info(f"Got {len(orders)} new orders and next {next_value}, account {self.account}")
+            logger.info(f"Got {len(orders)} {description} and next {next_value}, account {self.account}")
+            if pending is not None:
+                pending.difference_update(order.get("id") for order in page)
+                if not pending:
+                    break
             if not next_value:
                 break
+            if next_value in seen_cursors:
+                logger.error(
+                    f"WB повторил курсор {next_value} для кабинета {self.account}, "
+                    f"останавливаем пагинацию на {len(orders)} заказах"
+                )
+                break
+            seen_cursors.add(next_value)
 
         return orders
+
+    async def get_new_orders(self):
+        """Gets new orders from WB API."""
+        return await self._collect_paginated_orders(f"{self.url}/new", "new orders")
 
     async def get_orders(self):
         """Gets all orders from WB API."""
-        orders = []
-        next_value = 0
-        while True:
-            params = {"limit": 1000, "next": next_value}
-            response = await self.async_client.get(f"{self.url}", params=params, headers=self.headers)
-            data = parse_json(response)
-            orders.extend(data.get("orders", []))
-            next_value = data.get("next")
-            logger.info(f"Got {len(orders)} orders and next {next_value}, account {self.account}")
-            if not next_value:
-                break
+        return await self._collect_paginated_orders(self.url, "orders")
 
-        return orders
+    async def find_orders(self, order_ids: Iterable[int]) -> Dict[int, dict]:
+        """
+        Находит конкретные заказы в /api/v3/orders.
+        """
+        wanted = set(order_ids)
+        found: Dict[int, dict] = {}
+        if not wanted:
+            return found
+
+        now = int(time.time())
+        for days in ORDERS_LOOKUP_DAYS:
+            remaining = wanted - set(found)
+            if not remaining:
+                break
+            orders = await self._collect_paginated_orders(
+                self.url, f"orders за {days} сут.",
+                extra_params={"dateFrom": now - days * DAY_SEC},
+                stop_when_found=remaining,
+            )
+            for order in orders:
+                if order.get("id") in remaining:
+                    found.setdefault(order["id"], order)
+
+        if len(found) < len(wanted):
+            missing = sorted(wanted - set(found))
+            logger.warning(
+                f"Кабинет {self.account}: за {ORDERS_LOOKUP_DAYS[-1]} сут. в WB не найдено "
+                f"{len(missing)} из {len(wanted)} заказов: {missing[:20]}"
+            )
+        return found

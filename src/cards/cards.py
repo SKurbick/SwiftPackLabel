@@ -2,11 +2,18 @@
 Сервис для работы с карточками товаров Wildberries.
 """
 import asyncio
+from io import BytesIO
 from typing import List, Dict, Any, Optional
 
+from fastapi import HTTPException, status
+
+from src.cards.schema import WildQrPrintRequest
+from src.cards.wild_qr import WildQrPdfGenerator
+from src.concurrency import run_blocking
 from src.logger import app_logger as logger
 from src.wildberries_api.cards import Cards
 from src.models.article import ArticleDB
+from src.models.products import Products
 from src.utils import get_wb_tokens
 
 from src.response import AsyncHttpClient, parse_json
@@ -22,7 +29,22 @@ class CardsService:
             db: Соединение с базой данных (опционально)
         """
         self.db = db
-        self.async_client = AsyncHttpClient(timeout=30, retries=2, delay=1)
+        self.async_client = AsyncHttpClient(timeout=30, max_attempts=3)
+
+    async def print_wild_qr(self, data: WildQrPrintRequest) -> BytesIO:
+        product = await Products(self.db).get_wild_qr_data(data.product_article)
+        if not product:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Вилд {data.product_article} не найден!",
+            )
+
+        return await run_blocking(
+            WildQrPdfGenerator().create_document,
+            product["id"],
+            product["name"] or "",
+            data.count,
+        )
 
     async def get_vendor_codes_by_wild(self, wild: str) -> List[str]:
         """

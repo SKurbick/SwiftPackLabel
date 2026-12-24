@@ -2,13 +2,24 @@ import asyncio
 import json
 import pickle
 import time
-from typing import Any, Optional, Dict, List
+from contextlib import asynccontextmanager
+from typing import Any, AsyncIterator, Optional, Dict, Iterable, List, Awaitable, Callable
 from datetime import datetime, timedelta
 import redis.asyncio as redis
+from redis.exceptions import LockError
 
+from src.concurrency import run_blocking
+from src.db import db as main_db
 from src.orders.schema import OrderDetail
 from src.settings import settings
 from src.logger import app_logger as logger
+from src.diagnostics import (
+    current_refresh_id,
+    current_refresh_source,
+    diagnostics,
+    new_refresh_id,
+    safe_error,
+)
 from src.supplies.schema import SupplyIdResponseSchema
 
 from src.supplies.supplies import SuppliesService
@@ -17,8 +28,27 @@ from src.models.shipment_of_goods import ShipmentOfGoods
 from src.models.hanging_supplies import HangingSupplies
 from src.models.delivered_supplies import DeliveredSupplies
 
-from src.celery_app.tasks.hanging_supplies_sync import sync_hanging_supplies_with_data
+from src.background.jobs import sync_hanging_supplies
 
+from functools import partial
+from redis.asyncio.lock import Lock
+
+from src.cache_state import (
+    UPDATED_AT,
+    OperationCache,
+    hide_empty_assembly_supplies,
+    is_snapshot,
+    operation_cache,
+    publish_snapshots,
+    read_snapshot,
+)
+from src.supplies.empty_supply_cleaner import EmptySupplyCleaner
+
+ORDERS_CACHE_PATTERN = "cache:orders_all:*"
+
+
+class LockBusyError(Exception):
+    """Замок занят другой операцией дольше"""
 
 
 class GlobalCache:
@@ -38,6 +68,7 @@ class GlobalCache:
         self.is_connected = False
         # Флаг для тестирования оптимизированного метода кэширования
         self.use_optimized_cache = True  # Изменить на True для тестирования нового метода
+        self.refresh_tasks: Dict[str, asyncio.Task] = {}
         
     async def connect(self) -> None:
         """Подключение к Redis серверу."""
@@ -47,18 +78,25 @@ class GlobalCache:
                 redis_url += f":{settings.REDIS_PASSWORD}@"
             redis_url += f"{settings.REDIS_HOST}:{settings.REDIS_PORT}/{settings.REDIS_DB}"
             
-            self.redis_client = redis.from_url(
+            pool = redis.BlockingConnectionPool.from_url(
                 redis_url,
+                max_connections=max(2, settings.REDIS_MAX_CONNECTIONS),
+                timeout=settings.REDIS_POOL_WAIT_SEC,
                 encoding="utf-8",
                 decode_responses=False,  # Работаем с bytes для pickle
                 socket_connect_timeout=5,
                 socket_timeout=5,
                 retry_on_timeout=True
             )
+            self.redis_client = redis.Redis(connection_pool=pool)
             
             # Проверка подключения
             await self.redis_client.ping()
+            for pattern in ("cache:orders_all:*", "cache:supplies_all:*"):
+                async for key in self.redis_client.scan_iter(match=pattern):
+                    await self.redis_client.persist(key)
             self.is_connected = True
+            operation_cache.client = self.redis_client
             logger.info(f"Успешное подключение к Redis: {settings.REDIS_HOST}:{settings.REDIS_PORT}")
             
         except Exception as e:
@@ -80,8 +118,11 @@ class GlobalCache:
             # Закрываем соединение с Redis
             if self.redis_client:
                 await self.redis_client.close()
+                await self.redis_client.connection_pool.disconnect()
                 
             self.is_connected = False
+            if operation_cache.client is self.redis_client:
+                operation_cache.client = None
             logger.info("Отключение от Redis выполнено успешно")
             
         except Exception as e:
@@ -105,7 +146,10 @@ class GlobalCache:
             cached_data = await self.redis_client.get(key)
             if cached_data:
                 # Десериализация данных
-                data = pickle.loads(cached_data)
+                data = await run_blocking(pickle.loads, cached_data)
+                if is_snapshot(key):
+                    data = await read_snapshot(self.redis_client, key, data)
+                    data = hide_empty_assembly_supplies(key, data)
                 logger.debug(f"Кэш HIT для ключа: {key}")
                 return data
             else:
@@ -133,11 +177,12 @@ class GlobalCache:
             return False
             
         try:
-            # Удаляем старый ключ перед записью нового для экономии памяти
-            await self.redis_client.delete(key)
+            if is_snapshot(key):
+                await publish_snapshots(self.redis_client, {key: value})
+                return True
             
             # Сериализация данных
-            serialized_data = pickle.dumps(value)
+            serialized_data = await run_blocking(pickle.dumps, value)
             
             # Установка TTL
             cache_ttl = ttl or settings.CACHE_TTL
@@ -173,7 +218,125 @@ class GlobalCache:
         except Exception as e:
             logger.error(f"Ошибка при удалении ключа {key} из кэша: {str(e)}")
             return False
-    
+
+    @asynccontextmanager
+    async def exclusive(self, name: str, timeout: int, wait: int) -> AsyncIterator[None]:
+        """Не даёт двум операциям одновременно выполнять один и тот же участок."""
+        if not self.is_connected or not self.redis_client:
+            logger.warning(f"Redis недоступен, «{name}» выполняется без лока")
+            yield
+            return
+
+        lock = self.redis_client.lock(f"lock:{name}", timeout=timeout, blocking_timeout=wait)
+        if not await lock.acquire():
+            raise LockBusyError(name)
+        try:
+            yield
+        finally:
+            try:
+                await lock.release()
+            except LockError:
+                logger.warning(f"лок «{name}» истёк раньше, чем закончилась операция")
+
+    async def remove_orders_from_orders_cache(self, order_ids: Iterable[int]) -> None:
+        """Убирает взятые СЗ из всех списков создания круга."""
+        if self.is_connected and self.redis_client:
+            try:
+                await OperationCache(self.redis_client).record_taken_orders(order_ids)
+            except Exception:
+                logger.exception("Не удалось убрать взятые в круг задания из кеша")
+
+    async def mark_supply_delivered(self, account: str, supply_id: str) -> None:
+        """Убирает отправленную поставку из кеша сборки."""
+        if self.is_connected and self.redis_client:
+            await OperationCache(self.redis_client).mark_supply_delivered(account, supply_id)
+
+    async def is_fresh(self, key: str) -> bool:
+        """Проверяет, пора ли обновить снимок."""
+        stamp = await self.redis_client.hget(UPDATED_AT, key)
+        return bool(stamp and time.time() - float(stamp) < settings.CACHE_TTL)
+
+    async def request_refresh(
+        self, key: str = "all", loader: Callable[[], Awaitable[Any]] | None = None,
+    ) -> dict[str, bool]:
+        """Запускает одно фоновое обновление для всех пользователей."""
+        scope = "all" if key == "all" or key.startswith("cache:supplies_all:") else key
+        if scope != "all" and "time_delta:1.0|wild:None" in key:
+            if await self.redis_client.exists("lock:cache-refresh:all"):
+                return {"refreshing": True, "started": False}
+        lock = self.redis_client.lock(f"lock:cache-refresh:{scope}", timeout=90, blocking_timeout=0)
+        if not await lock.acquire(blocking=False):
+            return {"refreshing": True, "started": False}
+
+        task = asyncio.create_task(self._run_refresh(scope, key, loader, lock))
+        self.refresh_tasks[scope] = task
+        self.background_tasks.append(task)
+        task.add_done_callback(partial(self._forget_refresh, scope))
+        return {"refreshing": True, "started": True}
+
+    def _forget_refresh(self, scope: str, task: asyncio.Task) -> None:
+        """Убирает завершённую задачу из списка активных."""
+        if self.refresh_tasks.get(scope) is task:
+            self.refresh_tasks.pop(scope)
+        if task in self.background_tasks:
+            self.background_tasks.remove(task)
+
+    @staticmethod
+    async def _renew_refresh_lock(lock: Lock) -> None:
+        """Продлевает блокировку, пока идёт обновление."""
+        while True:
+            await asyncio.sleep(30)
+            await lock.extend(90, replace_ttl=True)
+
+    async def _build_refresh(self, key: str, loader: Callable[[], Awaitable[Any]] | None) -> None:
+        """Получает данные и сохраняет готовый снимок."""
+        if loader is None:
+            await self._warm_up_cache()
+            return
+        result = await loader()
+        if not await self.set(key, result):
+            raise RuntimeError(f"Не удалось опубликовать {key}")
+
+    async def _save_refresh_status(self, scope: str, status: str, error: Exception | None = None) -> None:
+        """Сохраняет результат обновления для проверки состояния."""
+        result = {"status": status, "at": time.time()}
+        if error is not None:
+            result["error"] = safe_error(error)
+        await self.redis_client.hset("cache-state:refresh-status", scope, json.dumps(result))
+
+    async def _run_refresh(
+        self, scope: str, key: str, loader: Callable[[], Awaitable[Any]] | None, lock: Lock,
+    ) -> bool:
+        """Выполняет обновление и освобождает блокировку после завершения."""
+        source_token = current_refresh_source.set("background")
+        heartbeat = asyncio.create_task(self._renew_refresh_lock(lock))
+        builder = asyncio.create_task(self._build_refresh(key, loader))
+        try:
+            await self._save_refresh_status(scope, "running")
+            done, _ = await asyncio.wait({builder, heartbeat}, return_when=asyncio.FIRST_COMPLETED)
+            if heartbeat in done:
+                builder.cancel()
+                await asyncio.gather(builder, return_exceptions=True)
+                await heartbeat
+            await builder
+            await self._save_refresh_status(scope, "success")
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception(f"Ошибка обновления {scope}; сохранён предыдущий снимок")
+            await self._save_refresh_status(scope, "error", exc)
+            return False
+        finally:
+            current_refresh_source.reset(source_token)
+            builder.cancel()
+            heartbeat.cancel()
+            await asyncio.gather(builder, heartbeat, return_exceptions=True)
+            try:
+                await lock.release()
+            except LockError:
+                logger.warning(f"Истёк замок обновления {scope}")
+
     async def clear_all(self) -> bool:
         """
         Очистка всего кэша.
@@ -244,254 +407,152 @@ class GlobalCache:
         try:
             info = await self.redis_client.info()
             keys_count = await self.redis_client.dbsize()
+            refresh_status = await self.redis_client.hgetall("cache-state:refresh-status")
+            updated_at = await self.redis_client.hgetall(UPDATED_AT)
+            active_refreshes = [
+                key.decode().removeprefix("lock:cache-refresh:")
+                async for key in self.redis_client.scan_iter(match="lock:cache-refresh:*")
+            ]
             
             return {
                 "connected": True,
                 "keys_count": keys_count,
                 "used_memory": info.get("used_memory_human", "Unknown"),
                 "connected_clients": info.get("connected_clients", 0),
-                "uptime": info.get("uptime_in_seconds", 0)
+                "uptime": info.get("uptime_in_seconds", 0),
+                "snapshots_updated_at": {
+                    key.decode(): float(value) for key, value in updated_at.items()
+                },
+                "refresh_status": {
+                    key.decode(): json.loads(value) for key, value in refresh_status.items()
+                },
+                "refreshing": bool(active_refreshes),
+                "active_refreshes": active_refreshes,
             }
             
         except Exception as e:
             logger.error(f"Ошибка при получении информации о кэше: {str(e)}")
             return {"connected": False, "error": str(e)}
     
-    async def warm_up_cache(self) -> None:
-        """
-        Прогрев кэша при запуске приложения.
-        Автоматически выбирает оптимизированный или legacy метод.
-        """
-        if self.use_optimized_cache:
-            logger.info("Используется ОПТИМИЗИРОВАННЫЙ метод прогрева кэша")
-            return await self.warm_up_cache_optimized()
-        else:
-            logger.info("Используется LEGACY метод прогрева кэша")
-            return await self.warm_up_cache_legacy()
+    async def warm_up_cache(self) -> bool:
+        """Запускает общее обновление и ждёт его результата."""
+        await self.request_refresh()
+        task = self.refresh_tasks.get("all")
+        if task:
+            return await asyncio.shield(task)
+        return False
+
+    async def _warm_up_cache(self) -> None:
+        """Обновляет кеш и записывает результат в диагностику."""
+        refresh_id = new_refresh_id()
+        source = current_refresh_source.get() or "unknown"
+        refresh_token = current_refresh_id.set(refresh_id)
+        diagnostics.start_wb_refresh(refresh_id, source)
+        try:
+            if self.use_optimized_cache:
+                logger.info("Используется ОПТИМИЗИРОВАННЫЙ метод прогрева кэша")
+                result = await self.warm_up_cache_optimized()
+            else:
+                logger.info("Используется LEGACY метод прогрева кэша")
+                result = await self.warm_up_cache_legacy()
+            diagnostics.finish_wb_refresh(refresh_id, "success")
+            return result
+        except Exception as e:
+            diagnostics.finish_wb_refresh(refresh_id, "error", safe_error(e))
+            raise
+        finally:
+            current_refresh_id.reset(refresh_token)
 
     async def warm_up_cache_legacy(self) -> None:
-        """
-        LEGACY: Прогрев кэша при запуске приложения (старый метод).
-        Заполняет кэш наиболее часто используемыми данными.
-        """
-        if not self.is_connected:
-            logger.warning("Redis не подключен, пропускаем прогрев кэша")
-            return
-            
-        logger.info("Начинаем прогрев кэша...")
-        
-        # Очищаем старые ключи перед прогревом для экономии памяти
-        try:
-            old_keys = await self.redis_client.keys("cache:*")
-            if old_keys:
-                await self.redis_client.delete(*old_keys)
-                logger.info(f"Удалено {len(old_keys)} старых ключей кэша")
-        except Exception as e:
-            logger.warning(f"Не удалось очистить старые ключи: {str(e)}")
-        
-        try:
-            
-            # Прогрев данных поставок для всех комбинаций hanging_only и is_delivery
-            try:
-                from src.db import db as main_db
-                async with main_db.connection() as connection:
-                    supplies_service = SuppliesService(connection)
-                    
-                    # Прогрев кэша для всех комбинаций параметров
-                    cache_combinations = [
-                        {"hanging_only": False, "is_delivery": False},  # Обычные поставки из WB API
-                        {"hanging_only": True, "is_delivery": False},   # Висячие поставки из WB API
-                        {"hanging_only": False, "is_delivery": True},   # Обычные поставки из доставки
-                        {"hanging_only": True, "is_delivery": True},    # Висячие поставки из доставки
-                    ]
-                    
-                    for combination in cache_combinations:
-                        hanging_only = combination["hanging_only"]
-                        is_delivery = combination["is_delivery"]
-                        
-                        try:
-                            logger.info(f"Прогрев кэша для hanging_only={hanging_only}, is_delivery={is_delivery}")
-                            
-                            # Получаем данные для конкретной комбинации параметров
-                            supplies_response = await supplies_service.get_list_supplies(
-                                hanging_only=hanging_only, 
-                                is_delivery=is_delivery
-                            )
-                            
-                            # Формируем ключ кэша с параметрами
-                            cache_key = f"cache:supplies_all:hanging_only:{hanging_only}|is_delivery:{is_delivery}"
-                            
-                            # Сохраняем в кэш
-                            await self.set(cache_key, supplies_response)
-                            
-                            logger.info(f"Кэш прогрет для {cache_key}: {len(supplies_response.supplies)} поставок")
-                            
-                        except Exception as e:
-                            logger.error(f"Ошибка прогрева кэша для hanging_only={hanging_only}, is_delivery={is_delivery}: {str(e)}")
-                            continue
-                    
-                    # Запускаем очистку пустых поставок только для данных из WB API
-                    try:
-                        from src.supplies.empty_supply_cleaner import EmptySupplyCleaner
-                        cleaner = EmptySupplyCleaner(self.redis_client)
-                        await cleaner.auto_clean_empty_supplies()
-                        logger.info("Автоочистка пустых поставок завершена")
-                    except Exception as e:
-                        logger.error(f"Ошибка автоочистки пустых поставок: {str(e)}")
-                    
-                    # Запускаем фоновую синхронизацию висячих поставок только для данных из WB API
-                    try:
-                        # Получаем данные из WB API для синхронизации
-                        supplies_ids = await supplies_service.get_information_to_supplies()
-                        supplies = supplies_service.group_result(await supplies_service.get_information_orders_to_supplies(supplies_ids))
-                        
-                        sync_hanging_supplies_with_data.delay(supplies)
-                        logger.info("Запущена фоновая синхронизация висячих поставок")
-                    except Exception as e:
-                        logger.error(f"Ошибка запуска фоновой синхронизации висячих поставок: {str(e)}")
-                        
-            except Exception as e:
-                logger.error(f"Ошибка при прогреве кэша поставок: {str(e)}")
-            
-            # Прогрев данных заказов (с правильными ключами и полными объектами)
-            try:
-                from src.db import db as main_db
-                async with main_db.connection() as connection:
-                    orders_service = OrdersService(connection)
-                    
-                    # Базовый запрос: time_delta=1.0, wild=None
-                    orders_data = await orders_service.get_filtered_orders(time_delta=1.0, article=None)
-                    
-                    # Создаем полные объекты OrderDetail
-                    order_details = [OrderDetail(**order) for order in orders_data]
-                    grouped_orders = await orders_service.group_orders_by_wild(order_details)
-                    
-                    # Правильный ключ с параметрами - используем увеличенный TTL
-                    cache_key_orders = "cache:orders_all:time_delta:1.0|wild:None"
-                    await self.set(cache_key_orders, grouped_orders)
-                    
-                    logger.info("Кэш заказов прогрет успешно")
-            except Exception as e:
-                logger.error(f"Ошибка при прогреве кэша заказов: {str(e)}")
-                
-            logger.info("Прогрев кэша завершен")
-            
-        except Exception as e:
-            logger.error(f"Общая ошибка при прогреве кэша: {str(e)}")
+        # Старый способ запуска тоже сохраняет кеш до готовности нового.
+        """Запускает безопасное обновление через прежний метод."""
+        await self.warm_up_cache_optimized()
 
     async def warm_up_cache_optimized(self) -> None:
-        """
-        УЛЬТРА-ОПТИМИЗИРОВАННЫЙ: Прогрев кэша при запуске приложения.
-        Получает ВСЕ данные WB API и delivery ОДИН РАЗ, затем генерирует все 4 комбинации.
-        Сокращает количество API запросов в ~10 раз!
-        """
+        """Обновляет списки СЗ и поставок независимо друг от друга."""
         if not self.is_connected:
-            logger.warning("Redis не подключен, пропускаем прогрев кэша")
-            return
-            
-        logger.info("Начинаем УЛЬТРА-ОПТИМИЗИРОВАННЫЙ прогрев кэша...")
-        start_time = time.time()
-        
-        # Очищаем старые ключи перед прогревом для экономии памяти
-        try:
-            old_keys = await self.redis_client.keys("cache:*")
-            if old_keys:
-                await self.redis_client.delete(*old_keys)
-                logger.info(f"Удалено {len(old_keys)} старых ключей кэша")
-        except Exception as e:
-            logger.warning(f"Не удалось очистить старые ключи: {str(e)}")
-        
-        try:
-            from src.db import db as main_db
-            async with main_db.connection() as connection:
-                supplies_service = SuppliesService(connection)
+            raise RuntimeError("Redis недоступен")
 
-                unified_data = await self._get_all_supplies_data_ultra_optimized(supplies_service)
+        results = await asyncio.gather(
+            self._refresh_supplies_snapshot(), self._refresh_orders_snapshot(),
+            return_exceptions=True,
+        )
+        errors = [result for result in results if isinstance(result, BaseException)]
+        if errors:
+            raise RuntimeError("; ".join(str(error) for error in errors))
 
-                all_combinations = await self._generate_all_combinations_from_unified_data(
-                    unified_data, supplies_service
+    async def _refresh_supplies_snapshot(self) -> None:
+        """Сохраняет сборку сразу после WB, не дожидаясь данных доставки."""
+        service = SuppliesService(main_db)
+        wb_data = await self._get_wb_supplies_data(service)
+        assembly = {}
+        for hanging in (False, True):
+            key = f"cache:supplies_all:hanging_only:{hanging}|is_delivery:False"
+            assembly[key] = await self._filter_wb_supplies_ultra_optimized(
+                wb_data['wb_supplies_grouped'], wb_data['wb_supplies_ids'], hanging, service,
+            )
+        await publish_snapshots(self.redis_client, assembly)
+        logger.info("Кеш «На сборке» опубликован: обычные и висячие поставки")
+        try:
+            delivery_data = await self._get_delivery_supplies_data(service, wb_data['all_active_supplies'])
+            delivery = {}
+            for hanging in (False, True):
+                key = f"cache:supplies_all:hanging_only:{hanging}|is_delivery:True"
+                delivery[key] = await self._filter_delivery_supplies_ultra_optimized(
+                    delivery_data['delivery_supplies_data'], delivery_data['delivery_supplies_ids'],
+                    hanging, service,
                 )
-                
-                # 3. КЭШИРУЕМ ВСЕ 4 КОМБИНАЦИИ
-                cache_mappings = [
-                    {"key": "hanging_only:False|is_delivery:False", "data": all_combinations['wb_normal']},
-                    {"key": "hanging_only:True|is_delivery:False", "data": all_combinations['wb_hanging']},
-                    {"key": "hanging_only:False|is_delivery:True", "data": all_combinations['delivery_normal']},
-                    {"key": "hanging_only:True|is_delivery:True", "data": all_combinations['delivery_hanging']},
-                ]
-                
-                for mapping in cache_mappings:
-                    try:
-                        cache_key = f"cache:supplies_all:{mapping['key']}"
-                        await self.set(cache_key, mapping['data'])
-                        
-                        logger.info(f"УЛЬТРА-ОПТИМИЗИРОВАННЫЙ кэш прогрет для {cache_key}: {len(mapping['data'].supplies)} поставок")
-                        
-                    except Exception as e:
-                        logger.error(f"Ошибка кэширования {mapping['key']}: {str(e)}")
-                        continue
-                
-                # 4. ОСТАЛЬНЫЕ ОПЕРАЦИИ (используем уже полученные данные)
-                try:
-                    from src.supplies.empty_supply_cleaner import EmptySupplyCleaner
-                    cleaner = EmptySupplyCleaner(self.redis_client)
-                    await cleaner.auto_clean_empty_supplies()
-                    logger.info("Автоочистка пустых поставок завершена")
-                except Exception as e:
-                    logger.error(f"Ошибка автоочистки пустых поставок: {str(e)}")
-                
-                # 5. СИНХРОНИЗАЦИЯ ВИСЯЧИХ ПОСТАВОК (используем уже полученные WB данные)
-                try:
-                    # Используем уже полученные данные вместо повторного API вызова
-                    sync_hanging_supplies_with_data.delay(unified_data['wb_supplies_grouped'])
-                    logger.info("Запущена фоновая синхронизация висячих поставок (ультра-оптимизация)")
-                except Exception as e:
-                    logger.error(f"Ошибка запуска фоновой синхронизации висячих поставок: {str(e)}")
-                        
-        except Exception as e:
-            logger.error(f"Ошибка при ультра-оптимизированном прогреве кэша поставок: {str(e)}")
-        
-        # 6. ПРОГРЕВ ДАННЫХ ЗАКАЗОВ (оставляем как есть)
+            await publish_snapshots(self.redis_client, delivery)
+            logger.info("Кеш доставки опубликован: обычные и висячие поставки")
+        except Exception:
+            logger.exception("Доставка не обновлена; готовый кеш сборки уже сохранён")
+            raise
         try:
-            from src.db import db as main_db
-            async with main_db.connection() as connection:
-                orders_service = OrdersService(connection)
-                
-                # Базовый запрос: time_delta=1.0, wild=None
-                orders_data = await orders_service.get_filtered_orders(time_delta=1.0, article=None)
-                
-                # Создаем полные объекты OrderDetail
-                order_details = [OrderDetail(**order) for order in orders_data]
-                grouped_orders = await orders_service.group_orders_by_wild(order_details)
-                
-                # Правильный ключ с параметрами - используем увеличенный TTL
-                cache_key_orders = "cache:orders_all:time_delta:1.0|wild:None"
-                await self.set(cache_key_orders, grouped_orders)
-                
-                logger.info("Кэш заказов прогрет успешно")
-        except Exception as e:
-            logger.error(f"Ошибка при прогреве кэша заказов: {str(e)}")
-        
-        elapsed_time = time.time() - start_time
-        logger.info(f"УЛЬТРА-ОПТИМИЗИРОВАННЫЙ прогрев кэша завершен за {elapsed_time:.2f} секунд")
+            await EmptySupplyCleaner(self.redis_client).auto_clean_empty_supplies()
+            async with asyncio.timeout(600):
+                await sync_hanging_supplies(wb_data['wb_supplies_grouped'])
+        except Exception:
+            logger.exception("Ошибка обслуживания поставок после публикации кеша")
+
+    async def _refresh_orders_snapshot(self) -> None:
+        """Обновляет списки СЗ с учётом фильтра по остаткам."""
+        service = OrdersService(main_db)
+        data = await service.get_filtered_orders(time_delta=1.0, article=None)
+        grouped = await service.group_orders_by_wild([OrderDetail(**order) for order in data])
+        values = {"cache:orders_all:time_delta:1.0|wild:None": grouped}
+        for positive_stock in (False, True):
+            key = f"cache:orders_all:positive_stock:{positive_stock}|time_delta:1.0|wild:None"
+            values[key] = service.filter_orders_by_stock(grouped, positive_stock)
+        await publish_snapshots(self.redis_client, values)
 
     async def _get_all_supplies_data_ultra_optimized(self, supplies_service) -> Dict[str, Any]:
-        """
-        УЛЬТРА-ОПТИМИЗИРОВАННОЕ получение ВСЕХ данных единым блоком:
-        1. WB API вызывается ОДИН РАЗ для всех случаев
-        2. БД запросы делаются ОДИН РАЗ
-        3. Для delivery используется трехуровневая система: Redis → PostgreSQL (delivered_supplies) → WB API
-        4. Все 4 комбинации генерируются из одних данных
-        """
-        logger.info("Получение ВСЕХ данных поставок ультра-оптимизированным способом...")
+        """Получает сборку и доставку, используя один список активных поставок."""
+        wb_data = await self._get_wb_supplies_data(supplies_service)
+        delivery_data = await self._get_delivery_supplies_data(
+            supplies_service, wb_data['all_active_supplies'],
+        )
+        return {**wb_data, **delivery_data}
 
-        # 1. ЕДИНСТВЕННЫЙ вызов WB API для получения ВСЕХ WB поставок
-        logger.info("1/5: Получение ВСЕХ WB поставок...")
-        wb_supplies_ids = await supplies_service.get_information_to_supplies()  # ОДИН РАЗ!
+    async def _get_wb_supplies_data(self, supplies_service) -> Dict[str, Any]:
+        """Загружает активные поставки и составы, нужные для сборки."""
+        all_active_supplies = await supplies_service.get_information_to_supplies(
+            strict=True, include_fbs2=True,
+        )
+        wb_supplies_ids = supplies_service.exclude_fbs2_assembly_supplies(all_active_supplies)
         logger.info("2/5: Получение ВСЕХ WB заказов...")
-        wb_orders_data = await supplies_service.get_information_orders_to_supplies(wb_supplies_ids)  # ОДИН РАЗ!
+        wb_orders_data = await supplies_service.get_information_orders_to_supplies(
+            wb_supplies_ids, strict=True, cache_empty=True,
+        )
         wb_supplies_grouped = supplies_service.group_result(wb_orders_data)
 
+        return {
+            'all_active_supplies': all_active_supplies,
+            'wb_supplies_ids': wb_supplies_ids,
+            'wb_supplies_grouped': wb_supplies_grouped,
+        }
+
+    async def _get_delivery_supplies_data(self, supplies_service, all_active_supplies) -> Dict[str, Any]:
+        """Загружает доставку отдельно от уже готовых данных сборки."""
         # 2. ЕДИНСТВЕННЫЕ запросы к БД для delivery данных
         logger.info("3/5: Получение delivery данных из БД...")
         basic_supplies_ids = await ShipmentOfGoods(supplies_service.db).get_weekly_supply_ids()  # ОДИН РАЗ!
@@ -502,7 +563,7 @@ class GlobalCache:
         logger.info("4/5: Обработка delivery поставок...")
         all_db_supplies_ids = supplies_service._merge_supplies_data(basic_supplies_ids, fictitious_supplies_ids)
         filtered_delivery_supplies_ids = supplies_service._exclude_wb_active_from_db_supplies(
-            all_db_supplies_ids, wb_supplies_ids  # ПЕРЕИСПОЛЬЗУЕМ!
+            all_db_supplies_ids, all_active_supplies
         )
 
         # 4. НОВОЕ: Используем трехуровневую систему кэширования для delivery поставок
@@ -549,7 +610,7 @@ class GlobalCache:
 
             # Получаем данные из WB API
             enriched_supplies = await supplies_service.get_information_to_supply_details(missing_formatted)
-            missing_orders = await supplies_service.get_information_orders_to_supplies(enriched_supplies)
+            missing_orders = await supplies_service.get_information_orders_to_supplies(enriched_supplies, strict=True)
 
             # Формируем result для недостающих
             missing_result = []
@@ -585,8 +646,6 @@ class GlobalCache:
         logger.info("ВСЕ данные поставок получены ультра-оптимизированным способом с БД кэшированием!")
 
         return {
-            'wb_supplies_ids': wb_supplies_ids,
-            'wb_supplies_grouped': wb_supplies_grouped,
             'delivery_supplies_data': stored_supplies,  # Данные из БД (Tier 2) + недостающие из API (Tier 3)
             'delivery_supplies_ids': filtered_delivery_supplies_ids
         }
@@ -721,7 +780,7 @@ class GlobalCache:
         while True:
             try:
                 # Обновляем каждые 8 минут вместо 10, чтобы данные не успевали истечь
-                refresh_interval = min(int(settings.CACHE_REFRESH_INTERVAL * 0.8), settings.CACHE_TTL - 120)  # На 2 минуты раньше истечения TTL
+                refresh_interval = max(1, int(settings.CACHE_REFRESH_INTERVAL * 0.8))
                 await asyncio.sleep(refresh_interval)
                 refresh_count += 1
                 
@@ -743,11 +802,15 @@ class GlobalCache:
                     logger.info(f"Очищено {cleaned_keys} истекших ключей перед обновлением")
                 
                 # Обновляем кэш
-                await self.warm_up_cache()
+                source_token = current_refresh_source.set("background")
+                try:
+                    success = await self.warm_up_cache()
+                finally:
+                    current_refresh_source.reset(source_token)
                 
                 # Логируем состояние после обновления
                 cache_info_after = await self.get_cache_info()
-                logger.info(f"[Refresh #{refresh_count}] Фоновое обновление кэша завершено")
+                logger.info(f"[Refresh #{refresh_count}] Обновление завершено, success={success}")
                 logger.info(f"Состояние кэша после обновления: {cache_info_after}")
                 
             except asyncio.CancelledError:
@@ -810,9 +873,13 @@ class GlobalCache:
         """Принудительное обновление кэша."""
         logger.info("Принудительное обновление кэша...")
         try:
-            await self.warm_up_cache()
+            source_token = current_refresh_source.set("manual")
+            try:
+                success = await self.warm_up_cache()
+            finally:
+                current_refresh_source.reset(source_token)
             logger.info("Принудительное обновление кэша завершено успешно")
-            return True
+            return success
         except Exception as e:
             logger.error(f"Ошибка при принудительном обновлении кэша: {str(e)}")
             return False
@@ -846,76 +913,10 @@ class GlobalCache:
             logger.error(f"Ошибка при селективном обновлении кэша {cache_type}: {str(e)}")
             return False
     
-    async def _refresh_supplies_cache(self, hanging_only: bool = None, is_delivery: bool = None) -> bool:
-        """Обновление кэша поставок с фильтрацией."""
-        try:
-            from src.db import db as main_db
-
-            # Определяем какие комбинации обновлять
-            combinations_to_update = []
-
-            if hanging_only is None and is_delivery is None:
-                # Обновляем все комбинации
-                combinations_to_update = [
-                    {"hanging_only": False, "is_delivery": False},
-                    {"hanging_only": True, "is_delivery": False},
-                    {"hanging_only": False, "is_delivery": True},
-                    {"hanging_only": True, "is_delivery": True},
-                ]
-            elif hanging_only is None:
-                combinations_to_update.extend([
-                    {"hanging_only": False, "is_delivery": is_delivery},
-                    {"hanging_only": True, "is_delivery": is_delivery},
-                ])
-            elif is_delivery is None:
-                combinations_to_update.extend([
-                    {"hanging_only": hanging_only, "is_delivery": False},
-                    {"hanging_only": hanging_only, "is_delivery": True},
-                ])
-            else:
-                combinations_to_update.append({
-                    "hanging_only": hanging_only, 
-                    "is_delivery": is_delivery
-                })
-
-            async with main_db.connection() as connection:
-                supplies_service = SuppliesService(connection)
-
-                success_count = 0
-                for combination in combinations_to_update:
-                    try:
-                        h_only = combination["hanging_only"]
-                        delivery = combination["is_delivery"]
-
-                        logger.info(f"Обновление кэша поставок: hanging_only={h_only}, is_delivery={delivery}")
-
-                        # Получаем свежие данные
-                        supplies_response = await supplies_service.get_list_supplies(
-                            hanging_only=h_only,
-                            is_delivery=delivery
-                        )
-
-                        # Формируем ключ кэша
-                        cache_key = f"cache:supplies_all:hanging_only:{h_only}|is_delivery:{delivery}"
-
-                        # Удаляем старый ключ и сохраняем новые данные
-                        await self.delete(cache_key)
-                        await self.set(cache_key, supplies_response)
-
-                        logger.info(f"Кэш обновлен для {cache_key}: {len(supplies_response.supplies)} поставок")
-                        success_count += 1
-
-                    except Exception as e:
-                        logger.error(f"Ошибка обновления кэша для {combination}: {str(e)}")
-                        continue
-
-                logger.info(f"Обновление кэша поставок завершено: {success_count}/{len(combinations_to_update)} успешно")
-                return success_count == len(combinations_to_update)
-
-        except Exception as e:
-            logger.error(f"Критическая ошибка при обновлении кэша поставок: {str(e)}")
-            return False
-    
+    async def _refresh_supplies_cache(self, hanging_only=None, is_delivery=None) -> bool:
+        # Связанные списки поставок обновляем вместе.
+        """Обновляет связанные списки поставок под общей блокировкой."""
+        return await self.warm_up_cache()
 
     def _extract_supply_ids_from_cache(self, cached_data) -> set:
         """
@@ -971,7 +972,6 @@ class GlobalCache:
         start_time = datetime.utcnow()
         
         try:
-            from src.db import db as main_db
             
             # Получаем кэшированные данные
             cached_delivery_normal = await self.get("cache:supplies_all:hanging_only:False|is_delivery:True")
@@ -982,11 +982,10 @@ class GlobalCache:
             cached_hanging_ids = self._extract_supply_ids_from_cache(cached_delivery_hanging)
             
             # Получаем текущие supply_id напрямую из БД (только номера)
-            async with main_db.connection() as connection:
-                supplies_service = SuppliesService(connection)
+            supplies_service = SuppliesService(main_db)
                 
-                current_normal_ids = await supplies_service.get_delivery_supplies_ids_only(hanging_only=False)
-                current_hanging_ids = await supplies_service.get_delivery_supplies_ids_only(hanging_only=True)
+            current_normal_ids = await supplies_service.get_delivery_supplies_ids_only(hanging_only=False)
+            current_hanging_ids = await supplies_service.get_delivery_supplies_ids_only(hanging_only=True)
             
             # Вычисляем различия
             normal_diff = self._calculate_supply_differences(cached_normal_ids, current_normal_ids)

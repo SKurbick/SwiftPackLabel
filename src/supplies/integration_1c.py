@@ -8,12 +8,15 @@ from aiohttp import BasicAuth
 from typing import List, Dict, Any, Optional, Tuple
 
 from src.logger import app_logger as logger
-from src.__init__ import account_inn_map
 from src.response import AsyncHttpClient
-from src.settings import settings
+from src.settings import settings, get_account_inn
 from src.models.onec_delivery_log import OneCDeliveryLog
 from src.orders.order_status_service import OrderStatusService
 from src.models.assembly_task_status import AssemblyTaskStatus
+from src.broker import broker_manager, RoutingKey, ExchangeName
+
+account_inn_map = get_account_inn()
+
 
 class OneCIntegration:
     """
@@ -23,7 +26,11 @@ class OneCIntegration:
 
     def __init__(self, db=None):
         """Инициализация класса интеграции с 1C."""
-        self.async_client = AsyncHttpClient(timeout=240,retries=30,delay=61)
+        self.async_client = AsyncHttpClient(
+            timeout=settings.ONEC_TIMEOUT_SEC,
+            max_attempts=settings.ONEC_MAX_ATTEMPTS,
+            backoff_base=settings.ONEC_RETRY_BACKOFF_BASE_SEC,
+        )
         self.db = db
 
     @staticmethod
@@ -222,7 +229,7 @@ class OneCIntegration:
         if "supply_wild_orders" not in data or not data["supply_wild_orders"]:
             return None
 
-        account_data = {"account": account, "inn": account_inn_map.get(account, ""), "data": []}
+        account_data = {"account": account, "inn": account_inn_map.get(account.upper(), ""), "data": []}
 
         for supply_id, supply_data in data["supply_wild_orders"].items():
             if "wilds" not in supply_data or not supply_data["wilds"]:
@@ -255,36 +262,64 @@ class OneCIntegration:
         Args:
             request_body: Тело запроса для отправки в 1C
         Returns:
-            Dict[str, Any]: Ответ от 1C или информация об ошибке
+            Dict[str, Any]: {"success": bool, "response": Any, "error": str | None}
         """
-
-        logger.info(f"Отправка данных в 1C: {len(str(request_body))} байт")
-
-        logger.info(f"Отправка данных в 1C: {request_body} байт")
+        if not settings.ONEC_HOST:
+            return self._delivery_error("Не задан адрес 1c")
 
         if not settings.ONEC_USER or not settings.ONEC_PASSWORD:
-            return {"status_code": 500, "message": "Отсутствуют учетные данные для 1C"}
+            return self._delivery_error("Отсутствуют учетные данные для 1C")
+
+        accounts_count = len(request_body.get("accounts", []))
+        logger.info(f"Отправка данных в 1C: кабинетов {accounts_count}")
 
         try:
-            auth = BasicAuth(settings.ONEC_USER, settings.ONEC_PASSWORD)
-            headers = {"Content-Type": "application/json", "Accept": "application/json"}
-
             response_text = await self.async_client._make_request(
-                "POST", settings.ONEC_HOST, json=request_body,
-                headers=headers, auth=auth
+                "POST",
+                settings.ONEC_HOST,
+                json=request_body,
+                headers={"Content-Type": "application/json", "Accept": "application/json"},
+                auth=BasicAuth(settings.ONEC_USER, settings.ONEC_PASSWORD),
             )
-
-            try:
-                result = json.loads(response_text) if isinstance(response_text, str) else response_text
-                logger.info(f"Успешный ответ от 1C: {result}")
-                return result
-            except json.JSONDecodeError:
-                logger.error(f"Ошибка при чтении JSON ответа от 1C: {response_text}")
-                return {"status_code": 500,"message": "Ошибка при чтении JSON ответа","response": response_text}
-
         except Exception as e:
-            logger.error(f"Ошибка при отправке данных в 1C: {str(e)}")
-            return {"status_code": 500, "message": f"Ошибка при отправке данных в 1C: {str(e)}"}
+            return self._delivery_error(f"Ошибка при отправке данных в 1C: {e}")
+
+        if response_text is None:
+            return self._delivery_error("запрос не удался после макссимального кол-ва попыток")
+
+        logger.info(f"1C принял данные об отгрузке: кабинетов {accounts_count}")
+        return {"success": True, "response": self._parse_response(response_text), "error": None}
+
+    @staticmethod
+    def _delivery_error(message: str) -> Dict[str, Any]:
+        """Единый формат неуспешной отправки в 1с"""
+        logger.error(message)
+        return {"success": False, "response": None, "error": message}
+
+    @staticmethod
+    def _parse_response(response_text: Any) -> Any:
+        """Тело ответа для логов"""
+        if not isinstance(response_text, str):
+            return response_text
+        try:
+            return json.loads(response_text)
+        except json.JSONDecodeError:
+            return response_text
+
+    @staticmethod
+    async def _publish(routing_key: RoutingKey, message: Dict[str, Any]) -> bool:
+        """Публикует сообщение в кролика"""
+        try:
+            await broker_manager.publish(
+                message=message,
+                routing_key=routing_key.value,
+                exchange=ExchangeName.FBS2_ORDERS.value,
+                persist=True,
+            )
+            return True
+        except Exception as error:
+            logger.error(f"Не удалось опубликовать сообщение в {routing_key.value}: {error}")
+            return False
 
     async def format_delivery_data(self, supply_ids: List[Any], order_wild_map: Dict[str, str]) -> Dict[
         str, List[Dict[str, Any]]]:
@@ -308,15 +343,18 @@ class OneCIntegration:
                 )
             
             formatted_data = self.build_final_structure(result_structure)
-            response = await self.send_to_1c(formatted_data)
+
+            logger.info("Отправка данных в шину для обработки")
+            await self._publish(RoutingKey.DELIVERED_ORDERS, formatted_data)
+            if not await self._publish(RoutingKey.ONEC_SHIPMENTS, formatted_data):
+                return {"code": 502, "message": "Данные не поставлены в очередь на отправку в 1C"}
+
+            response = {"code": 200}
 
             # Логируем в БД лог отправки
             if self.db:
                 delivery_log = OneCDeliveryLog(self.db)
                 await delivery_log.log_1c_integration(formatted_data, response)
-
-            # Логируем статус SENT_TO_1C для каждого заказа (если отправка успешна)
-            if self.db and isinstance(response, dict) and response.get("code") == 200:
                 await self._log_sent_to_1c_status(supply_ids, order_supply_map)
 
             return response

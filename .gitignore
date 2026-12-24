@@ -3,4 +3,10 @@
 **/__pycache__/
 src/logging/*.log
 src/.env
-src/tokens.jsontokens.json
+src/tokens.json
+tokens.json
+DOC_ANALYTICS
+docker-compose.local.yml
+.env
+text.txt
+/fix_bugs

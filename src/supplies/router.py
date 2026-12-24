@@ -1,15 +1,17 @@
 from typing import List, Dict
+from urllib.parse import quote
 
 from starlette.responses import StreamingResponse, JSONResponse
 from fastapi import APIRouter, Depends, Body, status, HTTPException, Path, Query
 
 from src.logger import app_logger as logger
-from src.auth.dependencies import get_current_user
+from src.auth.dependencies import get_current_user, get_user_access
 from src.supplies.schema import SupplyIdResponseSchema, SupplyIdBodySchema, WildFilterRequest, DeliverySupplyInfo, \
     SupplyIdWithShippedBodySchema, MoveOrdersRequest, MoveOrdersResponse, SupplyBarcodeListRequest, \
-    FictitiousDeliveryRequest, FictitiousDeliveryResponse, FictitiousShipmentRequest
+    FictitiousDeliveryRequest, FictitiousDeliveryResponse, FictitiousShipmentRequest, \
+    MoveOrdersByQRRequest, MoveOrdersByQRResponse
 from src.supplies.supplies import SuppliesService
-from src.db import get_db_connection, AsyncGenerator
+from src.db import get_db_connection, AsyncGenerator, DatabaseManager
 from src.service.service_pdf import collect_images_sticker_to_pdf, create_table_pdf
 from src.models.supply_operations import SupplyOperationsDB
 from src.service.zip_service import create_zip_archive
@@ -23,31 +25,25 @@ from src.cache.global_cache import global_cache
 supply = APIRouter(prefix='/supplies', tags=['Supplies'])
 
 
-@supply.get("/", response_model=SupplyIdResponseSchema, status_code=status.HTTP_200_OK)
 @global_cached(key="supplies_all", cache_only=True)
+async def _get_cached_supplies(hanging_only: bool, is_delivery: bool, db: DatabaseManager) -> SupplyIdResponseSchema:
+    return await SuppliesService(db).get_list_supplies(hanging_only=hanging_only, is_delivery=is_delivery)
+
+
+@supply.get(
+    "/", response_model=SupplyIdResponseSchema, status_code=status.HTTP_200_OK,
+    dependencies=[Depends(get_user_access)],
+)
 async def get_supplies(
         hanging_only: bool = False,
         is_delivery: bool = False,
-        db: AsyncGenerator = Depends(get_db_connection),
-        user: dict = Depends(get_current_user)
+        db: DatabaseManager = Depends(get_db_connection),
 ) -> SupplyIdResponseSchema:
-    """
-    Получить список поставок с фильтрацией по висячим и доставке.
-    
-    Примечание: Cache middleware проверяет глобальный кэш ПЕРЕД авторизацией.
-    Эта функция вызывается только если нет кэша или нужно обновление.
-    
-    Args:
-        hanging_only: Если True - вернуть только висячие поставки, если False - только обычные (не висячие)
-        is_delivery: Если True - получать поставки из отгрузок за неделю (таблица shipment_of_goods), 
-                    если False - получать из WB API
-        db: Соединение с базой данных
-        user: Текущий пользователь
-    Returns:
-        SupplyIdResponseSchema: Список поставок с их деталями
-    """
-    logger.info("get_supplies function called (no cache available)")
-    return await SuppliesService(db).get_list_supplies(hanging_only=hanging_only, is_delivery=is_delivery)
+    """Получить список поставок с фильтрацией по висячим и доставке."""
+    snapshot = await _get_cached_supplies(hanging_only, is_delivery, db)
+    if hanging_only and is_delivery:
+        return await SuppliesService(db).with_current_fictitious_shipments(snapshot)
+    return snapshot
 
 
 @supply.post("/upload_stickers",
@@ -78,7 +74,7 @@ async def upload_stickers_to_orders(
     result_stickers = await supplies_service.filter_and_fetch_stickers(supply_ids, allow_partial)
     selection_sheet_content = await create_table_pdf(result_stickers)
     pdf_sticker = await collect_images_sticker_to_pdf(result_stickers)
-    zip_buffer = create_zip_archive({
+    zip_buffer = await create_zip_archive({
         "stickers.pdf": pdf_sticker.getvalue(),
         "selection_sheet.pdf": selection_sheet_content.getvalue()
     })
@@ -264,39 +260,18 @@ async def deliver_fictitious_supply(
 
 
 @supply.post("/shipment_of_fictions",
-             status_code=status.HTTP_201_CREATED,
+             status_code=status.HTTP_200_OK,
              summary="Фиктивная отгрузка поставок с указанным количеством",
-             description="Выполняет фиктивную отгрузку указанного количества заказов из поставок",
+             description="Отгружает заказы или возвращает стикеры при повторе запроса для уже отгруженных заказов",
+             response_class=StreamingResponse,
              response_description="PDF файл с QR-стикерами отгруженных заказов",
-             responses={201: {"content": {"application/pdf": {}},
-                              "description": "PDF файл с QR-стикерами для фиктивно отгруженных заказов"}})
+             responses={200: {"content": {"application/pdf": {}}}})
 async def shipment_of_fictions_supply(
         request: FictitiousShipmentRequest = Body(..., description="Данные для фиктивной отгрузки"),
         db: AsyncGenerator = Depends(get_db_connection),
         user: dict = Depends(get_current_user)
 ) -> StreamingResponse:
-    """
-    Выполняет фиктивную отгрузку заказов из поставок.
-    
-    Алгоритм:
-    1. Получает актуальные данные о заказах через get_information_to_supply_details
-    2. Фильтрует уже фиктивно отгруженные заказы из БД (поле fictitious_shipped_order_ids)
-    3. Сортирует по времени создания (старые сначала)
-    4. Выбирает указанное количество заказов
-    5. Имитирует отгрузку (заглушка)
-    6. Сохраняет отгруженные order_id в fictitious_shipped_order_ids
-    
-    Args:
-        request: Данные запроса с поставками и количеством для отгрузки
-        db: Соединение с базой данных
-        user: Данные текущего пользователя
-        
-    Returns:
-        FictitiousDeliveryResponse: Результат операции с подробной информацией
-        
-    Raises:
-        HTTPException: В случае ошибки обработки запроса или недостатка заказов
-    """
+    """Отгружает товар из фиктивной поставки и возвращает PDF со стикерами."""
     logger.info(f"Запрос на фиктивную отгрузку {request.shipped_quantity} заказов "
                 f"из {len(request.supplies)} поставок от {user.get('username', 'unknown')}")
 
@@ -313,11 +288,18 @@ async def shipment_of_fictions_supply(
         
         # Всегда возвращаем PDF стикеры
         if result.get("stickers_pdf"):
-            filename = f"fictitious_shipment_stickers_{request.shipped_quantity}_{request.operator or user.get('username', 'unknown')}.pdf"
+            operator_name = request.operator or user.get('username', 'unknown')
+            filename = f"fictitious_shipment_stickers_{request.shipped_quantity}_{operator_name}.pdf"
+            encoded_filename = quote(filename, safe="")
+            content_disposition = (
+                f"attachment; filename={filename}"
+                if encoded_filename == filename
+                else f"attachment; filename*=UTF-8''{encoded_filename}"
+            )
             return StreamingResponse(
                 result["stickers_pdf"],
                 media_type="application/pdf", 
-                headers={'Content-Disposition': f'attachment; filename={filename}'}
+                headers={"Content-Disposition": content_disposition}
             )
         else:
             # Если стикеры не удалось сгенерировать, возвращаем ошибку
@@ -459,6 +441,10 @@ async def move_orders_between_supplies(
                         f"Залогировано {shipped_with_block_count} заблокированных заказов "
                         f"как SHIPPED_WITH_BLOCK (отгружены с оригинальным supply_id)"
                     )
+                    await status_service.log_canceled_shipped_as_delivered(
+                        invalid_status_orders,
+                        operator
+                    )
                 else:
                     logger.error(
                         f"❌ КРИТИЧНО: Отгрузка {len(invalid_status_orders)} заблокированных заказов НЕ удалась! "
@@ -466,6 +452,11 @@ async def move_orders_between_supplies(
                     )
 
         session_updated = None
+        if not request_data.operation_id and result.get("removed_order_ids"):
+            logger.warning(
+                f"operation_id не передан: {len(result['removed_order_ids'])} перемещённых заказов "
+                f"не удалены из сессии: {result['removed_order_ids'][:20]}"
+            )
         if request_data.operation_id and result.get("success") and result.get("removed_order_ids"):
             # НОВОЕ: В финальном режиме также удаляем из сессии заблокированные заказы
             # НО ТОЛЬКО если они реально были отгружены в 1C/Shipment!
@@ -521,6 +512,147 @@ async def move_orders_between_supplies(
         )
 
 
+@supply.post("/move-orders-by-qr",
+             status_code=status.HTTP_200_OK,
+             response_model=MoveOrdersByQRResponse,
+             summary="Перемещение заказов по QR-кодам",
+             description="Перемещает заказы по списку QR-кодов. Поддерживает два формата: barcode (*CN+tGIpw) и part_a+part_b (wild1440015)")
+async def move_orders_by_qr(
+        request_data: MoveOrdersByQRRequest = Body(..., description="Данные с QR-кодами для перемещения"),
+        db: AsyncGenerator = Depends(get_db_connection),
+        user: dict = Depends(get_current_user)
+) -> MoveOrdersByQRResponse:
+    """
+    Перемещает сборочные задания по списку QR-кодов.
+
+    В отличие от /move-orders, где система автоматически выбирает заказы по remove_count,
+    здесь оператор явно указывает конкретные QR-коды для перемещения.
+
+    Поддерживаемые форматы QR-кодов:
+    - Barcode (qr_data): начинается с '*', например '*CN+tGIpw' - от сканера
+    - Part format: part_a + part_b, например '11111112222' - ручной ввод
+
+    Args:
+        request_data: Список QR-кодов и параметры перемещения
+        db: Соединение с базой данных
+        user: Данные текущего пользователя
+
+    Returns:
+        MoveOrdersByQRResponse: Результат операции перемещения с детализацией по QR-кодам
+    """
+    logger.info(f"Запрос на перемещение заказов по QR от {user.get('username', 'unknown')}")
+    logger.info(f"Получено {len(request_data.qr_codes)} QR-кодов для перемещения")
+
+    try:
+        supply_service = SuppliesService(db)
+        operator = request_data.operator
+        result = await supply_service.move_orders_by_qr_implementation(request_data, user)
+
+        # === ЛОГИКА ИДЕНТИЧНА move_orders_between_supplies ===
+
+        # Извлекаем внутренние данные для логирования (не включаются в API response)
+        moved_orders_details = result.pop('_moved_orders_details', None)
+        invalid_status_orders = result.pop('_invalid_status_orders', [])
+        failed_movement_orders = result.pop('_failed_movement_orders', [])
+        shipment_success = result.pop('_shipment_success', False)
+
+        status_service = OrderStatusService(db)
+
+        # Логируем успешно перемещенные заказы
+        if moved_orders_details:
+            logged_count = await status_service.process_and_log_moved_orders(
+                moved_orders_details,
+                request_data.move_to_final,
+                operator
+            )
+            logger.info(
+                f"Залогировано {logged_count} успешно перемещенных заказов со статусом "
+                f"{'IN_FINAL_SUPPLY' if request_data.move_to_final else 'IN_HANGING_SUPPLY'}"
+            )
+
+        # Логируем блокированные заказы (с невалидным статусом или ошибками)
+        if invalid_status_orders or failed_movement_orders:
+            blocked_count = await status_service.log_blocked_orders_status(
+                invalid_status_orders,
+                failed_movement_orders,
+                operator
+            )
+            logger.info(
+                f"Залогировано {blocked_count} блокированных заказов "
+                f"(невалидный статус: {len(invalid_status_orders)}, "
+                f"ошибки перемещения: {len(failed_movement_orders)})"
+            )
+
+            # Если финальный режим, логируем SHIPPED_WITH_BLOCK для невалидных заказов
+            if request_data.move_to_final and invalid_status_orders and shipment_success:
+                shipped_with_block_count = await status_service.log_shipped_with_block_status(
+                    invalid_status_orders,
+                    operator
+                )
+                logger.info(
+                    f"Залогировано {shipped_with_block_count} заблокированных заказов "
+                    f"как SHIPPED_WITH_BLOCK (отгружены с оригинальным supply_id)"
+                )
+                await status_service.log_canceled_shipped_as_delivered(
+                    invalid_status_orders,
+                    operator
+                )
+
+        # Обновление сессии
+        session_updated = None
+        if not request_data.operation_id and result.get("removed_order_ids"):
+            logger.warning(
+                f"operation_id не передан: {len(result['removed_order_ids'])} перемещённых заказов "
+                f"не удалены из сессии: {result['removed_order_ids'][:20]}"
+            )
+        if request_data.operation_id and result.get("success") and result.get("removed_order_ids"):
+            removed_order_ids = result["removed_order_ids"].copy()
+
+            # В финальном режиме также удаляем из сессии заблокированные заказы
+            if request_data.move_to_final and invalid_status_orders and shipment_success:
+                blocked_order_ids = [
+                    order.get('id') if 'id' in order else order.get('order_id')
+                    for order in invalid_status_orders
+                    if order.get('id') is not None or order.get('order_id') is not None
+                ]
+                removed_order_ids.extend(blocked_order_ids)
+                logger.info(
+                    f"Удаление из сессии: {len(result['removed_order_ids'])} перемещённых + "
+                    f"{len(blocked_order_ids)} заблокированных = {len(removed_order_ids)} всего"
+                )
+
+            session_updated = await SupplyOperationsDB.update_response_data_after_move(
+                request_data.operation_id,
+                removed_order_ids
+            )
+
+        return MoveOrdersByQRResponse(
+            success=result.get("success", True),
+            message=result.get("message", "Операция перемещения заказов по QR выполнена"),
+            removed_order_ids=result.get("removed_order_ids", []),
+            processed_supplies=result.get("processed_supplies", 0),
+            processed_wilds=result.get("processed_wilds", 0),
+            total_orders=result.get("total_orders", 0),
+            successful_count=result.get("successful_count", 0),
+            invalid_status_count=result.get("invalid_status_count", 0),
+            blocked_but_shipped_count=result.get("blocked_but_shipped_count", 0),
+            failed_movement_count=result.get("failed_movement_count", 0),
+            total_failed_count=result.get("total_failed_count", 0),
+            session_updated=session_updated,
+            # QR-специфичные поля
+            total_qr_codes=result.get("total_qr_codes", 0),
+            not_found_qr_codes=result.get("not_found_qr_codes", []),
+            invalid_status_details=result.get("invalid_status_details", [])
+        )
+
+    except Exception as e:
+        logger.error(f"Ошибка при перемещении заказов по QR: {str(e)}")
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail=f"Ошибка при перемещении заказов по QR: {str(e)}"
+        )
+
+
 @supply.post("/clean-empty-supplies",
              status_code=status.HTTP_200_OK,
              summary="Очистка пустых поставок",
@@ -539,7 +671,7 @@ async def clean_empty_supplies(
 
     try:
 
-        cleaner = EmptySupplyCleaner(global_cache.redis)
+        cleaner = EmptySupplyCleaner(global_cache.redis_client)
         result = await cleaner.process_empty_supplies()
 
         return JSONResponse(content=result, status_code=status.HTTP_200_OK)

@@ -10,9 +10,18 @@ from PIL import Image
 
 from io import BytesIO
 
+from src.concurrency import map_limited, run_blocking
+from src.service.warehouses import (
+    group_by_account_and_warehouse,
+    load_warehouse_names,
+    needs_warehouse_marker,
+    resolve_order_warehouses,
+    supply_name_with_warehouse,
+)
 from src.service.service_pdf import collect_images_sticker_to_pdf
 from src.settings import settings
 from src.logger import app_logger as logger
+from src.orders.constants_to_block import BLOCKED_WILDS, is_fbs2_supply
 from src.supplies.integration_1c import OneCIntegration
 from src.utils import get_wb_tokens, process_local_vendor_code
 from src.wildberries_api.supplies import Supplies
@@ -25,7 +34,7 @@ from src.models.final_supplies import FinalSupplies
 from src.models.delivered_supplies import DeliveredSupplies
 from src.models.assembly_task_status import AssemblyTaskStatus
 from src.models.qr_scan_db import QRScanDB
-from src.response import AsyncHttpClient, parse_json
+from src.response import AsyncHttpClient, ExternalApiError, parse_json
 from fastapi import HTTPException
 
 from src.orders.order_status_service import OrderStatusService
@@ -37,12 +46,16 @@ from src.supplies.schema import (
     SupplyIdWithShippedBodySchema
 )
 
+from src.models.order_status_log import OrderStatus
+
+WB_CANCELED_STATUSES = ('canceled', 'canceled_by_client')
+
 
 class SuppliesService:
 
     def __init__(self, db: AsyncGenerator = None):
         self.db = db
-        self.async_client = AsyncHttpClient(timeout=120, retries=3, delay=5)
+        self.async_client = AsyncHttpClient(timeout=120, max_attempts=3)
 
     async def get_supply_detailed_info(self, supply_id: str, account: str) -> Optional[Dict[str, Any]]:
         """
@@ -116,14 +129,15 @@ class SuppliesService:
 
     async def get_current_supply_names_for_accounts(
         self, 
-        participating_combinations: Set[Tuple[str, str]], 
+        participating_combinations: Set[Tuple[str, str, int]], 
         request_data: Any
     ) -> Dict[str, str]:
         """
         Получает текущие названия поставок для аккаунтов из WB API.
         
         Args:
-            participating_combinations: Комбинации (wild_code, account)
+            participating_combinations: Комбинации (wild_code, account, warehouse_id).
+                Склад здесь не нужен — название берётся одно на кабинет
             request_data: Данные запроса с исходными поставками
             
         Returns:
@@ -132,7 +146,7 @@ class SuppliesService:
         current_supply_names = {}
         
         try:
-            for wild_code, account in participating_combinations:
+            for wild_code, account, _warehouse_id in participating_combinations:
                 if account in current_supply_names:
                     continue  # Уже получили название для этого аккаунта
                     
@@ -160,13 +174,15 @@ class SuppliesService:
         
         return current_supply_names
 
-    async def _create_new_final_supply(self, account: str, current_name: str) -> Optional[str]:
+    async def _create_new_final_supply(self, account: str, current_name: str,
+                                       warehouse_id: Optional[int] = None) -> Optional[str]:
         """
         Создает новую финальную поставку в WB API и сохраняет в БД.
         
         Args:
             account: Аккаунт WB
             current_name: Текущее название для преобразования
+            warehouse_id: ID склада WB, к которому будет привязана поставка
             
         Returns:
             str: ID созданной поставки или None при ошибке
@@ -195,7 +211,7 @@ class SuppliesService:
             # Сохраняем в БД final_supplies
             if self.db:
                 final_supplies_db = FinalSupplies(self.db)
-                await final_supplies_db.save_final_supply(new_supply_id, account, final_name)
+                await final_supplies_db.save_final_supply(new_supply_id, account, final_name, warehouse_id)
             
             return new_supply_id
             
@@ -205,11 +221,11 @@ class SuppliesService:
 
     async def _create_or_use_final_supplies(
         self, 
-        participating_combinations: Set[Tuple[str, str]], 
+        participating_combinations: Set[Tuple[str, str, int]], 
         wb_tokens: dict, 
         request_data: Any, 
         user: dict
-    ) -> Dict[Tuple[str, str], str]:
+    ) -> Dict[Tuple[str, str, int], str]:
         """
         Создает или использует существующие финальные поставки.
         
@@ -222,9 +238,13 @@ class SuppliesService:
         Returns:
             Dict[Tuple[str, str], str]: Маппинг комбинаций на supply_id
         """
-        # 1. Группируем по аккаунтам
-        unique_accounts = {account for _, account in participating_combinations}
-        logger.info(f"Обработка финальных поставок для аккаунтов: {unique_accounts}")
+        # 1. Группируем по паре «кабинет + склад»: WB держит в одной поставке
+        # только задания с одного склада, поэтому финальная поставка на кабинет
+        # не годится — заказы других складов она не примет
+        account_warehouses = {(account, warehouse_id)
+                              for _, account, warehouse_id in participating_combinations}
+        unique_accounts = {account for account, _ in account_warehouses}
+        logger.info(f"Обработка финальных поставок для {len(account_warehouses)} пар «кабинет+склад»")
         
         # 2. Получаем текущие названия поставок
         current_supply_names = await self.get_current_supply_names_for_accounts(
@@ -233,48 +253,59 @@ class SuppliesService:
         )
         
         # 3. Обрабатываем каждый аккаунт
-        account_final_supplies = {}  # {account: supply_id}
+        account_final_supplies = {}  # {(account, warehouse_id): supply_id}
         
         if self.db:
             final_supplies_db = FinalSupplies(self.db)
             
-            for account in unique_accounts:
+            marker_needed = needs_warehouse_marker({pair: None for pair in account_warehouses})
+            warehouse_names = await load_warehouse_names(self.db, unique_accounts)
+
+            for account, warehouse_id in account_warehouses:
                 current_name = current_supply_names.get(account, f"Финальная_поставка_{account}")
-                
-                # Ищем последнюю активную финальную поставку
-                last_final_supply = await final_supplies_db.get_latest_final_supply(account)
-                
+                if marker_needed.get(account):
+                    current_name = supply_name_with_warehouse(current_name, warehouse_id, warehouse_names)
+
+                # Ищем последнюю активную финальную поставку этого склада
+                last_final_supply = await final_supplies_db.get_latest_final_supply(account, warehouse_id)
+
                 if last_final_supply:
-                    logger.info(f"Найдена существующая финальная поставка {last_final_supply['supply_id']} для {account}")
-                    
+                    logger.info(
+                        f"Найдена существующая финальная поставка {last_final_supply['supply_id']} "
+                        f"для {account}, склад {warehouse_id}"
+                    )
+
                     # Проверяем статус в WB API
                     wb_status = await self.get_supply_detailed_info(
-                        last_final_supply["supply_id"], 
+                        last_final_supply["supply_id"],
                         account
                     )
-                    
+
                     if wb_status and not wb_status.get("done", True):
                         # Поставка активна - используем её
-                        account_final_supplies[account] = last_final_supply["supply_id"]
-                        logger.info(f"Используем активную финальную поставку {last_final_supply['supply_id']} для {account}")
+                        account_final_supplies[(account, warehouse_id)] = last_final_supply["supply_id"]
+                        logger.info(
+                            f"Используем активную финальную поставку {last_final_supply['supply_id']} "
+                            f"для {account}, склад {warehouse_id}"
+                        )
                     else:
-                        # Поставка неактивна - обновляем статус и создаем новую
-                        new_supply_id = await self._create_new_final_supply(account, current_name)
+                        # Поставка неактивна - создаем новую
+                        new_supply_id = await self._create_new_final_supply(account, current_name, warehouse_id)
                         if new_supply_id:
-                            account_final_supplies[account] = new_supply_id
+                            account_final_supplies[(account, warehouse_id)] = new_supply_id
                 else:
-                    # Нет существующих финальных поставок - создаем новую
-                    logger.info(f"Нет финальных поставок для {account}, создаем первую")
-                    new_supply_id = await self._create_new_final_supply(account, current_name)
+                    logger.info(f"Создаем финальную поставку для {account}, склад {warehouse_id}")
+                    new_supply_id = await self._create_new_final_supply(account, current_name, warehouse_id)
                     if new_supply_id:
-                        account_final_supplies[account] = new_supply_id
+                        account_final_supplies[(account, warehouse_id)] = new_supply_id
         
         # 4. Формируем результат для всех комбинаций
         new_supplies = {}
-        for wild_code, account in participating_combinations:
-            if account in account_final_supplies:
-                new_supplies[(wild_code, account)] = account_final_supplies[account]
-                logger.debug(f"Маппинг: ({wild_code}, {account}) -> {account_final_supplies[account]}")
+        for wild_code, account, warehouse_id in participating_combinations:
+            supply_id = account_final_supplies.get((account, warehouse_id))
+            if supply_id:
+                new_supplies[(wild_code, account, warehouse_id)] = supply_id
+                logger.debug(f"Маппинг: ({wild_code}, {account}, склад {warehouse_id}) -> {supply_id}")
         
         logger.info(f"Финальные поставки подготовлены: {len(new_supplies)} комбинаций -> {len(account_final_supplies)} поставок")
         return new_supplies
@@ -323,19 +354,48 @@ class SuppliesService:
                 else:
                     result[order.local_vendor_code].append(self.format_data_to_result(supply, order, name_and_photo))
         # self._change_category_name(result)
-        data = {k: sorted(v, key=lambda x: (x.get('createdAt', ''), x.get('id',
-                                                                          0)), reverse=True) for k, v in result.items()}
+        data = {k: sorted(v, key=lambda x: (x.get('createdAt') or '', x.get('id', 0)), reverse=True)
+                for k, v in result.items()}
         return dict(sorted(data.items(), key=lambda x: (min(item['subject_name']
                                                             for item in x[1]), min(item.get('id', 0) for item in x[1]),
                                                         x[0])))
 
     @staticmethod
-    async def get_information_to_supplies() -> List[Dict]:
+    async def get_information_to_supplies(strict: bool = False, include_fbs2: bool = False) -> List[Dict]:
+        """Собирает активные поставки; для сверки доставки учитывает оба склада."""
         logger.info("Получение данных по всем кабинетам о поставках")
+        accounts: List[str] = []
         tasks: List = []
         for account, token in get_wb_tokens().items():
-            tasks.append(Supplies(account, token).get_supplies_filter_done())
-        return await asyncio.gather(*tasks)
+            accounts.append(account)
+            tasks.append(Supplies(account, token).get_supplies_filter_done(include_fbs2=include_fbs2))
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        supplies: List[Dict] = []
+        for account, result in zip(accounts, results):
+            if isinstance(result, BaseException):
+                if strict:
+                    raise RuntimeError(f"Не удалось получить поставки кабинета {account}") from result
+                logger.error(f"Кабинет {account} пропущен, поставки вб не удалось получить: {result}")
+                supplies.append({account: []})
+            else:
+                supplies.append(result)
+        return supplies
+
+    @staticmethod
+    def exclude_fbs2_assembly_supplies(supplies: List[Dict]) -> List[Dict]:
+        """Убирает второй склад перед загрузкой состава поставок на сборке."""
+        result = []
+        for group in supplies:
+            selected = {}
+            for account, items in group.items():
+                selected[account] = [supply for supply in items if not is_fbs2_supply(supply.get('name'))]
+                logger.info(
+                    f"Отбор сборки ({account}): исключено ФБС 2: {len(items) - len(selected[account])}, "
+                    f"составов к загрузке: {len(selected[account])}"
+                )
+            result.append(selected)
+        return result
 
     async def get_information_to_supply_details(self, basic_supplies_ids: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
@@ -465,15 +525,170 @@ class SuppliesService:
 
         return filtered_supplies
 
-    @staticmethod
-    async def get_information_orders_to_supplies(supply_ids: List[dict]) -> List[Dict[str, Dict]]:
-        logger.info(f'Получение информации о заказах по конкретным поставкам,количество поставок : {len(supply_ids)}')
-        tasks = []
+    async def get_information_orders_to_supplies(
+        self, supply_ids: List[dict], strict: bool = False, cache_empty: bool = False,
+    ) -> List[Dict[str, Dict]]:
+        """
+        Получает информацию о заказах по конкретным поставкам.
+
+        Гибридный подход (оптимизированный):
+        1. Order IDs из WB API (параллельно по всем аккаунтам)
+        2. Детали заказов из БД (один batch запрос)
+        3. Fallback на WB API для заказов отсутствующих в БД (параллельно)
+        """
+        logger.info(f'Получение информации о заказах по конкретным поставкам, количество групп: {len(supply_ids)}')
+
+        supplies_by_account: Dict[str, List[str]] = {}
         for supplies in supply_ids:
-            for account, supply in supplies.items():
-                for sup in supply:
-                    tasks.append(Supplies(account, get_wb_tokens()[account]).get_supply_orders(sup.get("id")))
-        return await asyncio.gather(*tasks)
+            for account, supply_list in supplies.items():
+                if account not in supplies_by_account:
+                    supplies_by_account[account] = []
+                for sup in supply_list:
+                    supply_id = sup.get("id")
+                    if supply_id:
+                        supplies_by_account[account].append(supply_id)
+
+        total_supplies = sum(len(sups) for sups in supplies_by_account.values())
+        logger.info(f'Гибридный подход: {len(supplies_by_account)} аккаунтов, {total_supplies} поставок')
+
+        wb_tokens = get_wb_tokens()
+
+        # Шаг 1: Получаем order_ids из WB API ПАРАЛЛЕЛЬНО по всем аккаунтам
+        all_supply_order_ids: Dict[str, Dict[str, List[int]]] = {}
+        all_order_ids: List[int] = []
+        order_ids_by_account: Dict[str, Set[int]] = {}
+
+        clients = {account: Supplies(account, wb_tokens[account]) for account in supplies_by_account}
+        requests = [(account, sid) for account, ids in supplies_by_account.items() for sid in ids]
+
+        async def fetch_order_ids(item):
+            account, supply_id = item
+            client = clients[account]
+            if cache_empty:
+                return await client.get_supply_order_ids(supply_id, use_empty_cache=True)
+            return await client.get_supply_order_ids(supply_id)
+
+        # Лимит общий на весь обход, а не отдельный для каждого кабинета.
+        results = await map_limited(
+            fetch_order_ids, requests, settings.SUPPLY_FETCH_CONCURRENCY,
+            group=lambda item: item[0], per_group_limit=settings.SUPPLY_FETCH_PER_ACCOUNT,
+        )
+        for (account, supply_id), order_ids in zip(requests, results):
+            all_supply_order_ids.setdefault(account, {})[supply_id] = order_ids
+
+        # Собираем результаты
+        for account, supply_order_ids in all_supply_order_ids.items():
+            order_ids_by_account[account] = set()
+            for order_ids in supply_order_ids.values():
+                all_order_ids.extend(order_ids)
+                order_ids_by_account[account].update(order_ids)
+
+        for group in supply_ids:
+            for account, items in group.items():
+                for supply in items:
+                    if all_supply_order_ids.get(account, {}).get(supply.get('id')) == []:
+                        logger.info(
+                            f"Пустой состав: {supply.get('id')} ({account}), "
+                            f"название={supply.get('name')!r}"
+                        )
+
+        logger.info(f'Получено {len(all_order_ids)} order_ids из WB API (параллельно по {len(supplies_by_account)} аккаунтам)')
+
+        # Шаг 2: Получаем детали заказов из БД одним batch запросом
+        orders_details: Dict[int, Dict] = {}
+        if all_order_ids and self.db:
+            assembly_task_service = AssemblyTaskStatus(self.db)
+            orders_details = await assembly_task_service.get_orders_details_by_ids(all_order_ids)
+            logger.info(f'Получено {len(orders_details)} деталей заказов из БД')
+
+        # Шаг 3: Fallback - получаем отсутствующие заказы из WB API ПАРАЛЛЕЛЬНО
+        missing_order_ids = set(all_order_ids) - set(orders_details.keys())
+        if missing_order_ids:
+            logger.warning(f'Fallback: {len(missing_order_ids)} заказов не найдено в БД, получаем из WB API')
+
+            # Группируем missing по аккаунтам
+            missing_by_account: Dict[str, Set[int]] = {}
+            for account, account_order_ids in order_ids_by_account.items():
+                account_missing = account_order_ids & missing_order_ids
+                if account_missing:
+                    missing_by_account[account] = account_missing
+
+            async def fetch_missing_orders(account: str, missing_ids: Set[int]):
+                """Получает недостающие заказы для одного аккаунта."""
+                try:
+                    orders_api = Orders(account, wb_tokens[account])
+                    # Получаем только новые заказы (они с большей вероятностью отсутствуют в БД)
+                    # Это быстрее чем get_orders() который возвращает ВСЕ заказы
+                    all_orders = await orders_api.get_new_orders()
+
+                    found_orders = {}
+                    found_ids = set()
+                    for order in all_orders:
+                        order_id = order.get('id')
+                        if order_id in missing_ids:
+                            found_orders[order_id] = {
+                                "id": order_id,
+                                "article": order.get("article", ""),
+                                "nmId": order.get("nmId"),
+                                "createdAt": order.get("createdAt", ""),
+                                "convertedPrice": order.get("convertedPrice", 0),
+                            }
+                            found_ids.add(order_id)
+
+                    # Если не все нашли в new_orders, пробуем полный список
+                    still_missing = missing_ids - found_ids
+                    if still_missing:
+                        logger.info(f'Fallback {account}: {len(still_missing)} не найдено в new_orders, пробуем get_orders')
+                        for order in (await orders_api.find_orders(still_missing)).values():
+                            order_id = order.get('id')
+                            if order_id in still_missing:
+                                found_orders[order_id] = {
+                                    "id": order_id,
+                                    "article": order.get("article", ""),
+                                    "nmId": order.get("nmId"),
+                                    "createdAt": order.get("createdAt", ""),
+                                    "convertedPrice": order.get("convertedPrice", 0),
+                                }
+
+                    return account, found_orders
+                except Exception as e:
+                    logger.error(f'Fallback ошибка для аккаунта {account}: {e}')
+                    return account, {}
+
+            # Параллельный fallback по всем аккаунтам с missing
+            fallback_tasks = [
+                fetch_missing_orders(account, missing_ids)
+                for account, missing_ids in missing_by_account.items()
+            ]
+            fallback_results = await asyncio.gather(*fallback_tasks)
+
+            # Объединяем результаты fallback
+            for account, found_orders in fallback_results:
+                orders_details.update(found_orders)
+                logger.info(f'Fallback: получено {len(found_orders)} заказов для {account}')
+
+        # Шаг 4: Формируем результат в старом формате
+        results = []
+        still_missing = 0
+        for account, supply_data in all_supply_order_ids.items():
+            for supply_id, order_ids in supply_data.items():
+                orders_list = []
+                for oid in order_ids:
+                    if oid in orders_details:
+                        orders_list.append(orders_details[oid])
+                    else:
+                        still_missing += 1
+                        logger.warning(f'Заказ {oid} не найден ни в БД ни в WB API для поставки {supply_id}')
+
+                results.append({account: {supply_id: {"orders": orders_list}}})
+
+        if still_missing > 0:
+            if strict:
+                raise RuntimeError(f"Не удалось получить детали {still_missing} заказов; прежний кеш сохранён")
+            logger.error(f'ВНИМАНИЕ: {still_missing} заказов не найдено ни в БД ни в WB API!')
+
+        logger.info(f'Возвращено {len(results)} элементов в старом формате')
+        return results
 
     @staticmethod
     def group_result(result: List[dict]) -> Dict[str, Dict]:
@@ -524,6 +739,34 @@ class SuppliesService:
                                 createdAt=data["createdAt"])
                     for data in orders["orders"]]}
 
+    @staticmethod
+    def _exclude_blocked_wilds_supplies(supplies_data: List) -> List:
+        """Исключает поставки, заказы которых относятся к заблокированным вилдам"""
+
+        def _order_wild(order) -> str:
+            if isinstance(order, dict):
+                raw = order.get('local_vendor_code') or order.get('article') or ''
+            else:
+                raw = getattr(order, 'local_vendor_code', '') or getattr(order, 'article', '') or ''
+            return process_local_vendor_code(raw)
+
+        filtered = []
+        excluded = []
+        for supply in supplies_data:
+            orders = supply.get('orders', []) if isinstance(supply, dict) else getattr(supply, 'orders', [])
+            if orders and all(_order_wild(order) in BLOCKED_WILDS for order in orders):
+                supply_id = supply.get('supply_id') if isinstance(supply, dict) else getattr(supply, 'supply_id', '?')
+                excluded.append(supply_id)
+                continue
+            filtered.append(supply)
+
+        if excluded:
+            logger.info(
+                f"Скрыто {len(excluded)} поставок, полностью состоящих из заблокированных вилдов "
+                f"(BLOCKED_WILDS): {excluded}"
+            )
+        return filtered
+
     async def filter_supplies_by_hanging(self, supplies_data: List, hanging_only: bool = False) -> List:
         """
         Фильтрует список поставок по признаку "висячая".
@@ -538,6 +781,7 @@ class SuppliesService:
         Returns:
             List: Отфильтрованный список поставок
         """
+        supplies_data = self._exclude_blocked_wilds_supplies(supplies_data)
         hanging_supplies_list = await HangingSupplies(self.db).get_hanging_supplies()
         hanging_supplies_map = {(hs['supply_id'], hs['account']): hs for hs in hanging_supplies_list}
 
@@ -586,24 +830,10 @@ class SuppliesService:
 
                     # Добавляем количество отгруженных товаров
                     hanging_supply_data = hanging_supplies_map[key]
-                    fictitious_shipped_order_ids = hanging_supply_data.get('fictitious_shipped_order_ids', [])
-
-                    # Десериализуем fictitious_shipped_order_ids если это строка JSON
-                    if isinstance(fictitious_shipped_order_ids, str):
-                        try:
-                            fictitious_shipped_order_ids = json.loads(fictitious_shipped_order_ids)
-                        except json.JSONDecodeError:
-                            fictitious_shipped_order_ids = []
-
-                    if fictitious_shipped_order_ids and isinstance(fictitious_shipped_order_ids, list):
-                        # Подсчитываем уникальные ID заказов
-                        unique_shipped_ids = set(
-                            order.get('order_id') for order in fictitious_shipped_order_ids
-                            if isinstance(order, dict) and order.get('order_id')
-                        )
-                        supply["shipped_count"] = len(unique_shipped_ids)
-                    else:
-                        supply["shipped_count"] = 0
+                    unique_shipped_ids = HangingSupplies.parse_fictitious_shipped_order_ids(
+                        hanging_supply_data.get('fictitious_shipped_order_ids')
+                    )
+                    supply["shipped_count"] = len(unique_shipped_ids)
 
                     # Добавляем информацию о фиктивной доставке
                     is_fictitious_delivered = hanging_supply_data.get('is_fictitious_delivered', False)
@@ -711,6 +941,23 @@ class SuppliesService:
                     filtered_supplies.append(supply)
 
         return filtered_supplies
+
+    async def with_current_fictitious_shipments(self, snapshot: SupplyIdResponseSchema) -> SupplyIdResponseSchema:
+        """Применяет отметки об отгрузке, сохранённые после сборки снимка доставки."""
+        shipped_by_supply = await HangingSupplies(self.db).get_fictitious_shipped_order_ids_batch(
+            (supply.supply_id, supply.account) for supply in snapshot.supplies
+        )
+        supplies = []
+        for supply in snapshot.supplies:
+            shipped_ids = shipped_by_supply.get((supply.supply_id, supply.account), set())
+            canceled_ids = [order_id for order_id in supply.canceled_order_ids or [] if order_id not in shipped_ids]
+            unavailable_ids = shipped_ids.union(canceled_ids)
+            if any(order.order_id not in unavailable_ids for order in supply.orders):
+                supplies.append(supply.model_copy(update={
+                    "shipped_count": len(shipped_ids),
+                    "canceled_order_ids": canceled_ids,
+                }))
+        return snapshot.model_copy(update={"supplies": supplies})
 
     async def enrich_orders_with_qr_codes(self, supplies_data: List[Dict]) -> List[Dict]:
         """
@@ -931,7 +1178,7 @@ class SuppliesService:
             logger.info("Режим доставленных поставок: Redis → БД хранилище → WB API")
 
             # 1. Получаем номера доставленных поставок из источников
-            wb_active_supplies_ids = await self.get_information_to_supplies()
+            wb_active_supplies_ids = await self.get_information_to_supplies(include_fbs2=True)
             basic_supplies_ids = await ShipmentOfGoods(self.db).get_weekly_supply_ids()
             fictitious_supplies_ids = await HangingSupplies(self.db).get_weekly_fictitious_supplies_ids(
                 is_fictitious_delivered=True
@@ -1049,12 +1296,13 @@ class SuppliesService:
                             'account': account
                         })
 
-            marked_count, skipped_empty = await self._auto_mark_done_supplies_as_fictitious(active_supplies_only_false)
-            if marked_count > 0 or skipped_empty > 0:
-                logger.info(
-                    f"Автопометка: {marked_count} фиктивных, "
-                    f"{skipped_empty} пропущено (пустые)"
-                )
+#===============АВТОМАТИЧЕСКИЙ ПЕРЕВОД ПОСТАВОК В ФИКТИВНУЮ ДОСТАВКУ! БЕЗ ПЕРЕПИСЫВАНИЯ ВЛОЖЕННОЙ ЛОГИКИ МЕТОДА НЕ ВКЛЮЧАТЬ!===========
+            # marked_count, skipped_empty = await self._auto_mark_done_supplies_as_fictitious(active_supplies_only_false)
+            # if marked_count > 0 or skipped_empty > 0:
+            #     logger.info(
+            #         f"Автопометка: {marked_count} фиктивных, "
+            #         f"{skipped_empty} пропущено (пустые)"
+            #     )
 
         # Финальная фильтрация
         filtered_result = await self.filter_supplies_by_hanging(result, hanging_only)
@@ -1080,7 +1328,7 @@ class SuppliesService:
             logger.info(f"Получение только supply_id для delivery поставок, hanging_only={hanging_only}")
 
             # Получаем базовые данные как в get_list_supplies для is_delivery=True
-            wb_active_supplies_ids = await self.get_information_to_supplies()
+            wb_active_supplies_ids = await self.get_information_to_supplies(include_fbs2=True)
             basic_supplies_ids = await ShipmentOfGoods(self.db).get_weekly_supply_ids()
             fictitious_supplies_ids = await HangingSupplies(self.db).get_weekly_fictitious_supplies_ids(
                 is_fictitious_delivered=True)
@@ -1116,34 +1364,71 @@ class SuppliesService:
 
     async def check_current_orders(self, supply_ids: SupplyIdBodySchema, allow_partial: bool = False):
         logger.info("Проверка поставок на соответствие наличия заказов (сверка заказов по поставкам)")
-        tasks: List = [
-            Supplies(
-                supply.account, get_wb_tokens()[supply.account]
-            ).get_supply_orders(supply.supply_id)
-            for supply in supply_ids.supplies
-        ]
-        result: Dict[str, Dict] = self.group_result(await asyncio.gather(*tasks))
-        self._enrich_orders_with_created_at(supply_ids, result)
+        tokens = get_wb_tokens()
+        retry_delays = (2, 2)
+        empty_retry_delays = retry_delays + (3, 5, 8, 10)
 
-        for supply in supply_ids.supplies:
-            supply_orders: Set[int] = {order.order_id for order in supply.orders}
-            check_orders: Set[int] = {order.get("id") for order in
-                                      result[supply.account][supply.supply_id].get("orders", [])}
+        async def check_supply(supply: SupplyId, attempt: int) -> dict | None:
+            client = Supplies(supply.account, tokens[supply.account])
+            requested = {order.order_id for order in supply.orders}
+            actual = set(await client.get_supply_order_ids(supply.supply_id))
+            diff = requested - actual if allow_partial else requested ^ actual
+            if not diff:
+                if attempt > 1:
+                    logger.info(
+                        f"Состав {supply.supply_id} ({supply.account}) подтверждён "
+                        f"на попытке {attempt}, заказов в WB: {len(actual)}"
+                    )
+                return await client.get_supply_order_details(supply.supply_id, list(requested), db=self.db)
+            delays = empty_retry_delays if not actual else retry_delays
+            if attempt <= len(delays):
+                logger.warning(
+                    f"Сверка {supply.supply_id} ({supply.account}), попытка {attempt}: "
+                    f"в запросе {len(requested)}, в WB {len(actual)}, повтор через {delays[attempt - 1]} с"
+                )
+                return None
 
+            self._log_orders_mismatch(supply, requested, actual)
             if allow_partial:
-                # Для частичной отгрузки: проверяем, что заказы из запроса существуют в поставке
-                missing_orders = supply_orders - check_orders
-                if missing_orders:
-                    raise HTTPException(status_code=409,
-                                        detail=f'Заказы {missing_orders} не найдены в поставке {supply.supply_id} '
-                                               f'в кабинете {supply.account}')
+                detail = (f'Заказы {diff} не найдены в поставке {supply.supply_id} '
+                          f'в кабинете {supply.account}')
             else:
-                # Для полной печати: проверяем точное соответствие (текущая логика)
-                diff: Set[int] = supply_orders.symmetric_difference(check_orders)
-                if diff:
-                    raise HTTPException(status_code=409,
-                                        detail=f'Есть различия между поставками {diff} в кабинете {supply.account}'
-                                               f' Номер поставки : {supply.supply_id}')
+                detail = (f'Есть различия между поставками {diff} в кабинете {supply.account}'
+                          f' Номер поставки : {supply.supply_id}')
+            raise HTTPException(status_code=409, detail=detail)
+
+        pending = supply_ids.supplies
+        results = []
+        try:
+            for attempt, delay in enumerate((0, *empty_retry_delays), start=1):
+                if delay:
+                    await asyncio.sleep(delay)
+                batch = await asyncio.gather(*(check_supply(supply, attempt) for supply in pending))
+                results.extend(result for result in batch if result is not None)
+                pending = [supply for supply, result in zip(pending, batch) if result is None]
+                if not pending:
+                    break
+        except ExternalApiError as error:
+            # Без этой ветки сбой WB выглядел как расхождение состава поставки:
+            # состав приезжал пустым и сверка ругалась на «различия»
+            logger.error(f"Сверка заказов прервана: {error}")
+            raise HTTPException(
+                status_code=502,
+                detail=f"Не удалось получить состав поставок из WB: {error}. Повторите попытку."
+            )
+        self._enrich_orders_with_created_at(supply_ids, self.group_result(results))
+
+    @staticmethod
+    def _log_orders_mismatch(supply, requested: Set[int], actual: Set[int]) -> None:
+        """Пишет в лог причину расхождения составов перед ответом 409."""
+        only_requested = sorted(requested - actual)
+        only_actual = sorted(actual - requested)
+        logger.warning(
+            f"Расхождение состава поставки {supply.supply_id} ({supply.account}): "
+            f"в запросе {len(requested)} заказов, в составе WB {len(actual)}. "
+            f"Только в запросе ({len(only_requested)}): {only_requested[:20]}. "
+            f"Только в составе ({len(only_actual)}): {only_actual[:20]}"
+        )
 
     @staticmethod
     def _enrich_orders_with_created_at(supply_ids: SupplyIdBodySchema, wb_result: Dict[str, Dict]) -> None:
@@ -1276,7 +1561,7 @@ class SuppliesService:
         """
         try:
             supply = Supplies(account, get_wb_tokens()[account])
-            supply_data = await supply.get_supply_orders(supply_id)
+            supply_data = await supply.get_supply_orders(supply_id, db=self.db)
 
             if not supply_data or account not in supply_data or supply_id not in supply_data[account]:
                 logger.error(f"Не удалось получить данные о поставке {supply_id} для аккаунта {account}")
@@ -1302,7 +1587,20 @@ class SuppliesService:
         wb_tokens = get_wb_tokens()
         tasks = [Supplies(supply.account, wb_tokens.get(supply.account, "")).deliver_supply(supply.supply_id)
                  for supply in supply_ids]
-        await asyncio.gather(*tasks, return_exceptions=True)
+        results = await asyncio.gather(*tasks, return_exceptions=True)
+
+        failed = [
+            (supply.supply_id, supply.account, result)
+            for supply, result in zip(supply_ids, results)
+            if isinstance(result, Exception)
+        ]
+        for supply_id, account, error in failed:
+            logger.error(f"Не удалось перевести поставку {supply_id} ({account}) в доставку: {error}")
+        if failed:
+            logger.error(f"Не переведены в доставку {len(failed)} из {len(supply_ids)} поставок")
+            raise RuntimeError(
+                "WB не подтвердил доставку поставок: " + ", ".join(supply_id for supply_id, _, _ in failed)
+            )
 
     def _create_fictitious_delivery_response(self, success: bool, message: str, supply_id: str, account: str,
                                              delivery_response=None, marked_as_fictitious: bool = False,
@@ -1397,14 +1695,16 @@ class SuppliesService:
     def _is_delivery_successful(self, delivery_response: Any) -> bool:
         """
         Проверяет успешность ответа от WB API.
-        
+
         Args:
             delivery_response: Ответ от WB API
-            
+
         Returns:
             bool: True если доставка успешна
         """
-        if hasattr(delivery_response, 'status_code') and delivery_response.status_code >= 400:
+        if delivery_response is None:
+            return False
+        if isinstance(delivery_response, dict) and (delivery_response.get("errors") or delivery_response.get("error")):
             return False
         return True
 
@@ -1446,10 +1746,10 @@ class SuppliesService:
             # Логируем статус FICTITIOUS_DELIVERED для всех заказов поставки
             if self.db:
                 try:
-                    # Получаем все заказы поставки из WB API
+                    # Получаем все заказы поставки (оптимизировано через БД)
                     wb_tokens = get_wb_tokens()
                     supplies_api = Supplies(account, wb_tokens[account])
-                    supply_orders_response = await supplies_api.get_supply_orders(supply_id)
+                    supply_orders_response = await supplies_api.get_supply_orders(supply_id, db=self.db)
 
                     # Извлекаем список заказов из вложенной структуры
                     # Структура: {account: {supply_id: {"orders": [...]}}}
@@ -1674,17 +1974,21 @@ class SuppliesService:
         response_text = await self.async_client.post(
             settings.SHIPMENT_API_URL, json=shipment_data)
 
-        if response_text:
-            try:
-                response_data = parse_json(response_text)
-                logger.info(f"Данные успешно отправлены в API: {response_data}")
-                return True
-            except ValueError as e:
-                logger.error(f"Ошибка парсинга ответа API: {e}")
-                logger.error(f"Сырой ответ: {response_text}")
-                return False
-        else:
-            logger.error("Не получен ответ от API")
+        if response_text is None:
+            logger.error("Не получен ответ от API отгрузок: запрос не удался после всех попыток")
+            return False
+
+        if response_text == "":
+            logger.info("Данные успешно отправлены в API (пустой ответ)")
+            return True
+
+        try:
+            response_data = parse_json(response_text)
+            logger.info(f"Данные успешно отправлены в API: {response_data}")
+            return True
+        except ValueError as e:
+            logger.error(f"Ошибка парсинга ответа API: {e}")
+            logger.error(f"Сырой ответ: {response_text}")
             return False
 
     def validate_unique_vendor_code(self, supplies: List[SupplyId]) -> str:
@@ -1968,9 +2272,9 @@ class SuppliesService:
                     logger.error(f"Токен для аккаунта {account} не найден")
                     continue
 
-                # Создаем задачу для получения заказов
+                # Создаем задачу для получения заказов (оптимизировано через БД)
                 supplies_api = Supplies(account, wb_tokens[account])
-                task = supplies_api.get_supply_orders(supply_item.supply_id)
+                task = supplies_api.get_supply_orders(supply_item.supply_id, db=self.db)
                 tasks.append(task)
                 task_metadata.append((wild_code, account, supply_item.supply_id))
 
@@ -2103,7 +2407,7 @@ class SuppliesService:
         Подготавливает задачи и выполняет параллельное создание поставок в WB API.
         
         Args:
-            participating_combinations: Комбинации (wild_code, account)
+            participating_combinations: Комбинации (wild_code, account, warehouse_id)
             wb_tokens: Токены WB для аккаунтов
             
         Returns:
@@ -2112,12 +2416,20 @@ class SuppliesService:
         tasks = []
         task_metadata = []
 
-        for wild_code, account in participating_combinations:
+        marker_needed = needs_warehouse_marker({(account, warehouse_id): None
+                                                for _, account, warehouse_id in participating_combinations})
+        warehouse_names = await load_warehouse_names(
+            self.db, {account for _, account, _ in participating_combinations}
+        )
+
+        for wild_code, account, warehouse_id in participating_combinations:
             supply_full_name = f"Висячая_FBS_{wild_code}_{datetime.now().strftime('%d.%m.%Y_%H:%M')}_{account}"
+            if marker_needed.get(account):
+                supply_full_name = supply_name_with_warehouse(supply_full_name, warehouse_id, warehouse_names)
             supplies_api = Supplies(account, wb_tokens[account])
             task = supplies_api.create_supply(supply_full_name)
             tasks.append(task)
-            task_metadata.append((wild_code, account))
+            task_metadata.append((wild_code, account, warehouse_id))
 
         # Параллельное выполнение всех запросов
         results = await asyncio.gather(*tasks, return_exceptions=True)
@@ -2139,23 +2451,34 @@ class SuppliesService:
         """
         new_supplies = {}
 
-        for (wild_code, account), result in zip(task_metadata, results):
+        for (wild_code, account, warehouse_id), result in zip(task_metadata, results):
             if isinstance(result, Exception):
-                logger.error(f"Исключение при создании поставки для {wild_code}, {account}: {str(result)}")
+                logger.error(
+                    f"Исключение при создании поставки для {wild_code}, {account}, "
+                    f"склад {warehouse_id}: {str(result)}"
+                )
                 continue
 
             try:
                 if 'id' in result:
                     new_supply_id = result['id']
-                    new_supplies[(wild_code, account)] = new_supply_id
-                    logger.info(f"Создана поставка {new_supply_id} для {wild_code} в кабинете {account}")
+                    new_supplies[(wild_code, account, warehouse_id)] = new_supply_id
+                    logger.info(
+                        f"Создана поставка {new_supply_id} для {wild_code} в кабинете {account}, "
+                        f"склад {warehouse_id}"
+                    )
 
                     # Сохраняем как висячую поставку в БД
                     await self._save_as_hanging_supply(new_supply_id, account, wild_code, user)
                 else:
-                    logger.error(f"Ошибка создания поставки для {wild_code}, {account}: {result}")
+                    logger.error(
+                        f"Ошибка создания поставки для {wild_code}, {account}, склад {warehouse_id}: {result}"
+                    )
             except Exception as e:
-                logger.error(f"Ошибка обработки результата создания поставки для {wild_code}, {account}: {str(e)}")
+                logger.error(
+                    f"Ошибка обработки результата создания поставки для {wild_code}, {account}, "
+                    f"склад {warehouse_id}: {str(e)}"
+                )
 
         return new_supplies
 
@@ -2188,147 +2511,106 @@ class SuppliesService:
             logger.error(
                 f"Ошибка при сохранении висячей поставки {supply_id} для {wild_code} в аккаунте {account}: {str(e)}")
 
-    async def _create_new_supplies(self, participating_combinations: Set[Tuple[str, str]], wb_tokens: dict,
-                                   user: dict) -> Dict[Tuple[str, str], str]:
+    async def _create_new_supplies(self, participating_combinations: Set[Tuple[str, str, int]], wb_tokens: dict,
+                                   user: dict) -> Dict[Tuple[str, str, int], str]:
         """
         Создает новые поставки для участвующих комбинаций параллельно.
         
         Args:
-            participating_combinations: Комбинации (wild_code, account)
+            participating_combinations: Комбинации (wild_code, account, warehouse_id)
             wb_tokens: Токены WB для аккаунтов
             
         Returns:
-            Dict[Tuple[str, str], str]: Новые поставки по ключу (wild_code, account)
+            Dict[Tuple[str, str, int], str]: Новые поставки по ключу комбинации
         """
         results, task_metadata = await self._prepare_and_execute_create_supplies(participating_combinations, wb_tokens)
         return await self._process_create_supplies_results(results, task_metadata, user)
 
     async def _move_orders_to_supplies(self, selected_orders_for_move: List[dict],
-                                       new_supplies: Dict[Tuple[str, str], str], wb_tokens: dict,
-                                       check_status: bool = False) -> Tuple[List[int], List[dict]]:
+                                       supply_by_order: Dict[int, str],
+                                       wb_tokens: dict) -> Tuple[List[int], List[dict]]:
         """
-        Перемещает отобранные заказы в новые поставки параллельно.
+        Перемещает отобранные заказы в новые поставки.
 
         Args:
             selected_orders_for_move: Отобранные заказы для перемещения
-            new_supplies: Новые поставки по ключу (wild_code, account)
+            supply_by_order: Новые поставки по id заказа
             wb_tokens: Токены WB для аккаунтов
-            check_status: Проверять ли статус заказов перед добавлением (default False, т.к. делаем пре-валидацию)
 
         Returns:
             Tuple[List[int], List[dict]]: (ID успешно перемещенных заказов, список неудачных попыток с деталями)
         """
-        # Подготовка задач для параллельного перемещения
-        tasks = []
-        task_metadata = []
+        orders_by_target: Dict[Tuple[str, str], List[dict]] = defaultdict(list)
+        moved_order_ids: List[int] = []
+        failed_orders: List[dict] = []
 
         for order in selected_orders_for_move:
-            wild_code = order['wild_code']
-            account = order['account']
-            order_id = order['id']
-
-            # Находим новую поставку для этой комбинации
-            new_supply_id = new_supplies.get((wild_code, account))
+            # Находим новую поставку этого заказа: у одного кабинета их может
+            # быть несколько — по одной на склад
+            new_supply_id = supply_by_order.get(order['id'])
             if not new_supply_id:
-                logger.warning(f"Не найдена новая поставка для {wild_code}, {account}")
+                error_msg = "Не нашлось поставки для перемещения (не определён склад заказа)"
+                logger.error(
+                    f"Заказ {order['id']} ({order['account']}, {order['wild_code']}) "
+                    f"не перемещен: {error_msg}"
+                )
+                failed_orders.append({
+                    'order_id': order['id'],
+                    'account': order['account'],
+                    'wild_code': order['wild_code'],
+                    'original_supply_id': order.get('original_supply_id'),
+                    'new_supply_id': None,
+                    'error': error_msg,
+                    'reason': 'no_target_supply'
+                })
                 continue
 
-            # Создаем задачу для добавления заказа в поставку
-            supplies_api = Supplies(account, wb_tokens[account])
-            task = supplies_api.add_order_to_supply(new_supply_id, order_id, check_status=check_status)
-            tasks.append(task)
-            task_metadata.append({
-                'order_id': order_id,
-                'account': account,
-                'wild_code': wild_code,
-                'original_supply_id': order['original_supply_id'],
-                'new_supply_id': new_supply_id
-            })
+            orders_by_target[(order['account'], new_supply_id)].append(order)
 
-        # Параллельное выполнение всех запросов
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        if not orders_by_target:
+            logger.warning("Нет заказов с назначенной поставкой — перемещать нечего")
+            return moved_order_ids, failed_orders
 
-        # Обработка результатов
-        moved_order_ids = []
-        failed_orders = []
+        targets = list(orders_by_target)
+        results = await asyncio.gather(
+            *(Supplies(account, wb_tokens[account]).add_orders_to_supply(
+                supply_id, [order['id'] for order in orders_by_target[(account, supply_id)]]
+            ) for account, supply_id in targets),
+            return_exceptions=True,
+        )
 
-        for metadata, result in zip(task_metadata, results):
-            order_id = metadata['order_id']
-            original_supply_id = metadata['original_supply_id']
-            new_supply_id = metadata['new_supply_id']
-            account = metadata['account']
-            wild_code = metadata['wild_code']
+        for (account, new_supply_id), result in zip(targets, results):
+            failed_by_exception = isinstance(result, Exception)
 
-            # Проверка на исключение
-            if isinstance(result, Exception):
+            if failed_by_exception:
+                accepted: Set[int] = set()
                 error_msg = f"Исключение при перемещении: {str(result)}"
-                logger.error(f"Заказ {order_id} ({account}): {error_msg}")
+                logger.error(f"Поставка {new_supply_id} ({account}): {error_msg}")
+            else:
+                accepted = result
+                error_msg = "WB не принял сборочное задание в поставку"
+
+            for order in orders_by_target[(account, new_supply_id)]:
+                order_id = order['id']
+
+                if order_id in accepted:
+                    moved_order_ids.append(order_id)
+                    logger.info(
+                        f"Заказ {order_id} ({account}, {order['wild_code']}) перемещен "
+                        f"из {order['original_supply_id']} в {new_supply_id}"
+                    )
+                    continue
+
+                logger.error(f"Заказ {order_id} ({account}) не перемещен: {error_msg}")
                 failed_orders.append({
                     'order_id': order_id,
                     'account': account,
-                    'wild_code': wild_code,
-                    'original_supply_id': original_supply_id,
+                    'wild_code': order['wild_code'],
+                    'original_supply_id': order['original_supply_id'],
                     'new_supply_id': new_supply_id,
                     'error': error_msg,
-                    'reason': 'exception'
+                    'reason': 'exception' if failed_by_exception else 'wb_api_error'
                 })
-                continue
-
-            # Проверка на ошибку в ответе WB API
-            if isinstance(result, dict) and result.get('error'):
-                error_msg = result.get('error', 'Неизвестная ошибка')
-                logger.error(f"Ошибка WB API при перемещении заказа {order_id} ({account}): {error_msg}")
-                failed_orders.append({
-                    'order_id': order_id,
-                    'account': account,
-                    'wild_code': wild_code,
-                    'original_supply_id': original_supply_id,
-                    'new_supply_id': new_supply_id,
-                    'error': error_msg,
-                    'reason': 'wb_api_error'
-                })
-                continue
-
-            # Проверка на неуспешный ответ
-            if isinstance(result, dict) and result.get('success') == False:
-                error_msg = result.get('errorText', 'Операция не выполнена')
-                logger.error(f"Неудачное перемещение заказа {order_id} ({account}): {error_msg}")
-                failed_orders.append({
-                    'order_id': order_id,
-                    'account': account,
-                    'wild_code': wild_code,
-                    'original_supply_id': original_supply_id,
-                    'new_supply_id': new_supply_id,
-                    'error': error_msg,
-                    'reason': 'unsuccessful_response'
-                })
-                continue
-
-            # Проверка на успешный ответ: пустая строка (код 204) означает успех
-            if isinstance(result, str) and result == "":
-                # Успешное перемещение (WB API вернул 204 с пустым телом)
-                moved_order_ids.append(order_id)
-                logger.info(f"Заказ {order_id} ({account}, {wild_code}) успешно перемещен из {original_supply_id} в {new_supply_id}")
-                continue
-
-            # Если result - это dict с успешным статусом, тоже считаем успехом
-            if isinstance(result, dict) and not result.get('error') and result.get('success') != False:
-                moved_order_ids.append(order_id)
-                logger.info(f"Заказ {order_id} ({account}, {wild_code}) перемещен из {original_supply_id} в {new_supply_id}")
-                continue
-
-            # Любой другой случай - ошибка
-            error_msg = f"Неожиданный ответ API: {type(result).__name__} = {result}"
-            logger.error(f"Некорректный ответ для заказа {order_id} ({account}): {error_msg}")
-            failed_orders.append({
-                'order_id': order_id,
-                'account': account,
-                'wild_code': wild_code,
-                'original_supply_id': original_supply_id,
-                'new_supply_id': new_supply_id,
-                'error': error_msg,
-                'reason': 'invalid_response_type'
-            })
 
         logger.info(f"Результат перемещения: успешно {len(moved_order_ids)}, неудачно {len(failed_orders)}")
         return moved_order_ids, failed_orders
@@ -2357,22 +2639,22 @@ class SuppliesService:
         logger.info(f"Участвующие комбинации (wild, account): {participating_combinations}")
 
         # 3. Создание целевых поставок
-        new_supplies = await self._create_target_supplies(participating_combinations, request_data, user)
+        supply_by_order = await self._create_target_supplies(selected_orders_for_move, request_data, user)
 
         # 4. Выполнение перемещения заказов с валидацией
         moved_order_ids, invalid_status_orders, failed_movement_orders = await self._execute_orders_move(
-            selected_orders_for_move, new_supplies
+            selected_orders_for_move, supply_by_order
         )
 
         # 5. Отправка данных во внешние системы (успешно перемещенные + заблокированные)
         shipment_success, blocked_prepared_count = await self._process_external_systems_integration(
-            request_data, selected_orders_for_move, moved_order_ids, new_supplies, user,
+            request_data, selected_orders_for_move, moved_order_ids, supply_by_order, user,
             invalid_status_orders, failed_movement_orders
         )
 
         # 6. Возврат результата со статистикой
         return self._create_success_result(
-            moved_order_ids, new_supplies, selected_orders_for_move,
+            moved_order_ids, supply_by_order, selected_orders_for_move,
             invalid_status_orders, failed_movement_orders,
             request_data.move_to_final, shipment_success, blocked_prepared_count
         )
@@ -2399,16 +2681,43 @@ class SuppliesService:
 
         return selected_orders_for_move, participating_combinations
 
-    async def _create_target_supplies(self, participating_combinations: Set[Tuple[str, str]], 
-                                    request_data, user: dict) -> Dict[Tuple[str, str], str]:
+    async def _create_target_supplies(self, selected_orders: List[dict],
+                                      request_data, user: dict) -> Dict[int, str]:
         """
         Создает целевые поставки для перемещения заказов.
-        
+
+        Поставки разделяются по складам: WB не принимает в одну поставку задания
+        с разных складов, а финальная поставка вдобавок переиспользуется — без
+        разделения заказы «чужого» склада отбивались бы при каждой отгрузке.
+
+        Args:
+            selected_orders: Заказы, отобранные для перемещения
+            request_data: Данные запроса (в т.ч. флаг move_to_final)
+            user: Данные пользователя
+
         Returns:
-            Dict: Словарь новых поставок {(wild_code, account): supply_id}
+            Dict[int, str]: {id заказа: id поставки, в которую его перемещать}
         """
         wb_tokens = get_wb_tokens()
-        
+
+        order_ids_by_account: Dict[str, List[int]] = defaultdict(list)
+        for order in selected_orders:
+            order_ids_by_account[order['account']].append(order['id'])
+
+        order_warehouses = await resolve_order_warehouses(order_ids_by_account, self.db)
+
+        # Комбинации, для которых нужны поставки: вилд + кабинет + склад
+        participating_combinations = {
+            (order['wild_code'], order['account'], order_warehouses[order['id']])
+            for order in selected_orders
+            if order['id'] in order_warehouses
+        }
+        if not participating_combinations:
+            raise HTTPException(
+                status_code=502,
+                detail="Не удалось определить склад ни у одного заказа — поставки не создаются"
+            )
+
         if getattr(request_data, 'move_to_final', False):
             logger.info("Создание финальных поставок")
             new_supplies = await self._create_or_use_final_supplies(
@@ -2423,8 +2732,25 @@ class SuppliesService:
         if not new_supplies:
             raise HTTPException(status_code=500, detail="Не удалось создать поставки для перемещения")
 
-        logger.info(f"Успешно создано {len(new_supplies)} поставок")
-        return new_supplies
+        # Разворачиваем в маппинг по заказу — вызывающему коду не нужно знать про склады
+        supply_by_order: Dict[int, str] = {}
+        undetected = []
+        for order in selected_orders:
+            warehouse_id = order_warehouses.get(order['id'])
+            supply_id = new_supplies.get((order['wild_code'], order['account'], warehouse_id))
+            if supply_id:
+                supply_by_order[order['id']] = supply_id
+            else:
+                undetected.append(order['id'])
+
+        if undetected:
+            logger.error(
+                f"Для {len(undetected)} заказов не нашлось поставки "
+                f"(не определён склад или поставка не создалась): {undetected[:20]}"
+            )
+
+        logger.info(f"Успешно создано {len(new_supplies)} поставок для {len(supply_by_order)} заказов")
+        return supply_by_order
 
     def _determine_blocked_status(self, supplier_status: str) -> str:
         """
@@ -2585,11 +2911,16 @@ class SuppliesService:
             supplier_status = status_info.get("supplier_status", "unknown")
             wb_status = status_info.get("wb_status", "unknown")
 
-            if can_add:
+            canceled_by_wb = wb_status in WB_CANCELED_STATUSES and supplier_status != "complete"
+
+            if can_add and not canceled_by_wb:
                 valid_orders.append(order)
             else:
                 # Определяем конкретный статус блокировки
-                blocked_status = self._determine_blocked_status(supplier_status)
+                if canceled_by_wb:
+                    blocked_status = OrderStatus.BLOCKED_CANCELED
+                else:
+                    blocked_status = self._determine_blocked_status(supplier_status)
 
                 # Сохраняем ПОЛНЫЙ объект заказа + информацию о блокировке
                 # Это нужно для отправки в 1C/Shipment с оригинальным supply_id
@@ -2598,7 +2929,8 @@ class SuppliesService:
                     'blocked_status': blocked_status,  # Для логирования
                     'blocked_supplier_status': supplier_status,
                     'blocked_wb_status': wb_status,
-                    'blocked_reason': f"supplierStatus={supplier_status}, wbStatus={wb_status}"
+                    'blocked_reason': f"supplierStatus={supplier_status}, wbStatus={wb_status}",
+                    'canceled_by_wb': canceled_by_wb
                 })
 
         logger.info(
@@ -2620,7 +2952,7 @@ class SuppliesService:
         return valid_orders, invalid_orders
 
     async def _execute_orders_move(self, selected_orders_for_move: List[dict],
-                                 new_supplies: Dict[Tuple[str, str], str]) -> Tuple[List[int], List[dict], List[dict]]:
+                                 supply_by_order: Dict[int, str]) -> Tuple[List[int], List[dict], List[dict]]:
         """
         Выполняет перемещение заказов в новые поставки с предварительной валидацией статусов.
 
@@ -2651,9 +2983,9 @@ class SuppliesService:
         wb_tokens = get_wb_tokens()
 
         if valid_orders:
-            # check_status=False, т.к. мы уже сделали пре-валидацию
+            # Статусы уже проверены пре-валидацией выше
             moved_order_ids, failed_movement_orders = await self._move_orders_to_supplies(
-                valid_orders, new_supplies, wb_tokens, check_status=False
+                valid_orders, supply_by_order, wb_tokens
             )
         else:
             logger.warning("Нет валидных заказов для перемещения после проверки статусов")
@@ -2681,7 +3013,7 @@ class SuppliesService:
         request_data,
         selected_orders_for_move: List[dict],
         moved_order_ids: List[int],
-        new_supplies: Dict[Tuple[str, str], str],
+        supply_by_order: Dict[int, str],
         user: dict,
         invalid_status_orders: List[dict] = None,
         failed_movement_orders: List[dict] = None
@@ -2745,7 +3077,7 @@ class SuppliesService:
 
             # 3. Обновляем supply_id для успешно перемещённых (на новые поставки)
             updated_moved_orders = self._update_orders_with_new_supply_ids(
-                successfully_moved_orders, new_supplies
+                successfully_moved_orders, supply_by_order
             )
 
             # 4. НОВОЕ: Объединяем обе группы для отправки в 1C/Shipment
@@ -2753,8 +3085,9 @@ class SuppliesService:
 
             # 5. НОВОЕ: Создаём supplies_dict с ОБОИМИ типами поставок (новые + старые)
             supplies_dict = {
-                supply_id: account
-                for (wild_code, account), supply_id in new_supplies.items()
+                supply_by_order[order['id']]: order['account']
+                for order in successfully_moved_orders
+                if order['id'] in supply_by_order
             }
 
             # Добавляем старые supply_id из заблокированных заказов
@@ -2791,7 +3124,7 @@ class SuppliesService:
             # НОВОЕ: Создаем резерв с перемещением для висячих поставок (только для успешно перемещенных)
             reserve_success = await self._create_reserve_with_movement_for_wilds(
                 successfully_moved_orders,
-                new_supplies,
+                supply_by_order,
                 user
             )
 
@@ -2806,7 +3139,7 @@ class SuppliesService:
     async def _create_reserve_with_movement_for_wilds(
         self,
         selected_orders: List[dict],
-        new_supplies: Dict[Tuple[str, str], str],
+        supply_by_order: Dict[int, str],
         user: dict
     ) -> bool:
         """
@@ -2815,7 +3148,7 @@ class SuppliesService:
 
         Args:
             selected_orders: Отобранные заказы для перемещения
-            new_supplies: Новые поставки {(wild_code, account): supply_id}
+            supply_by_order: Новые поставки {id заказа: supply_id}
             user: Данные пользователя
 
         Returns:
@@ -2837,7 +3170,7 @@ class SuppliesService:
 
             key = (wild_code, account, original_supply_id)
             grouped_data[key]["orders"].append(order)
-            grouped_data[key]["new_supply_id"] = new_supplies.get((wild_code, account))
+            grouped_data[key]["new_supply_id"] = supply_by_order.get(order['id'])
             grouped_data[key]["account"] = account
 
         # Формируем данные для каждой группы
@@ -2991,13 +3324,13 @@ class SuppliesService:
         return await self._send_shipped_goods_to_api(shipped_goods_data)
 
     def _update_orders_with_new_supply_ids(self, selected_orders: List[dict], 
-                                         new_supplies: Dict[Tuple[str, str], str]) -> List[dict]:
+                                         supply_by_order: Dict[int, str]) -> List[dict]:
         """
         Обновляет supply_id в заказах на новые целевые поставки.
         
         Args:
             selected_orders: Исходные заказы со старыми supply_id
-            new_supplies: Маппинг {(wild_code, account): new_supply_id}
+            supply_by_order: Маппинг {id заказа: new_supply_id}
             
         Returns:
             List[dict]: Заказы с обновленными supply_id
@@ -3011,11 +3344,12 @@ class SuppliesService:
             if 'supply_id' not in updated_order:
                 updated_order['supply_id'] = updated_order.get('original_supply_id', '')
             
-            # Обновляем на новый supply_id
-            key = (order['wild_code'], order['account'])
-            if key in new_supplies:
-                updated_order['supply_id'] = new_supplies[key]
-                logger.debug(f"Обновлен supply_id для заказа {order['id']}: {order.get('original_supply_id', 'N/A')} -> {new_supplies[key]}")
+            # Обновляем на новый supply_id (у заказов одного кабинета поставки
+            # могут быть разными, если склады разные)
+            new_supply_id = supply_by_order.get(order['id'])
+            if new_supply_id:
+                updated_order['supply_id'] = new_supply_id
+                logger.debug(f"Обновлен supply_id для заказа {order['id']}: {order.get('original_supply_id', 'N/A')} -> {new_supply_id}")
             else:
                 logger.warning(f"Не найдено новое supply_id для заказа {order['id']} ({key})")
                 
@@ -3101,7 +3435,7 @@ class SuppliesService:
         }
 
     def _create_success_result(self, moved_order_ids: List[int],
-                             new_supplies: Dict[Tuple[str, str], str],
+                             supply_by_order: Dict[int, str],
                              selected_orders_for_move: List[dict],
                              invalid_status_orders: List[dict],
                              failed_movement_orders: List[dict],
@@ -3113,7 +3447,7 @@ class SuppliesService:
 
         Args:
             moved_order_ids: ID успешно перемещенных заказов
-            new_supplies: Созданные целевые поставки
+            supply_by_order: Поставка каждого перемещённого заказа
             selected_orders_for_move: Все отобранные для перемещения заказы
             invalid_status_orders: Заказы с невалидным статусом WB
             failed_movement_orders: Заказы с ошибками при перемещении
@@ -3151,10 +3485,9 @@ class SuppliesService:
         moved_orders_details = []
         for order in selected_orders_for_move:
             if order['id'] in moved_order_ids:  # Только успешно перемещенные
-                key = (order['wild_code'], order['account'])
                 moved_orders_details.append({
                     'order_id': order['id'],
-                    'supply_id': new_supplies.get(key),
+                    'supply_id': supply_by_order.get(order['id']),
                     'account': order['account'],
                     'wild': order['wild_code']
                 })
@@ -3174,14 +3507,8 @@ class SuppliesService:
 
         # В финальном режиме, если отгрузка успешна, добавляем заблокированные заказы
         if move_to_final and shipment_success:
-            blocked_order_ids = []
-            # Добавляем ID из invalid_status_orders
+            blocked_order_ids = []         
             for order in invalid_status_orders:
-                order_id = order.get('order_id', order.get('id'))
-                if order_id:
-                    blocked_order_ids.append(order_id)
-            # Добавляем ID из failed_movement_orders
-            for order in failed_movement_orders:
                 order_id = order.get('order_id', order.get('id'))
                 if order_id:
                     blocked_order_ids.append(order_id)
@@ -3189,11 +3516,18 @@ class SuppliesService:
             final_removed_order_ids.extend(blocked_order_ids)
             logger.info(f"Добавлено {len(blocked_order_ids)} заблокированных заказов в removed_order_ids (финальный режим, успешная отгрузка)")
 
+        if failed_movement_orders:
+            logger.warning(
+                f"{len(failed_movement_orders)} заказов не перемещены и не отгружены — "
+                f"остаются в сессии для повторной попытки: "
+                f"{[o.get('order_id', o.get('id')) for o in failed_movement_orders][:20]}"
+            )
+
         return {
             "success": True,
             "message": message,
             "removed_order_ids": final_removed_order_ids,
-            "processed_supplies": len(new_supplies),
+            "processed_supplies": len(set(supply_by_order.values())),
             "processed_wilds": len({order['wild_code'] for order in selected_orders_for_move}),
             # Статистика (вместо подробных списков заказов)
             "total_orders": total_orders,
@@ -3391,6 +3725,65 @@ class SuppliesService:
             "shipment_result": success
         }
 
+    async def _create_supplies_split_by_warehouse(
+            self, orders: List[dict], supply_name: str,
+            order_id_key: str = "order_id") -> Tuple[Dict[int, str], List[Tuple[str, str]]]:
+        """
+        Создаёт по поставке на каждую пару «кабинет + склад».
+        """
+        order_ids_by_account: Dict[str, List[int]] = defaultdict(list)
+        for order in orders:
+            order_ids_by_account[order["account"]].append(order[order_id_key])
+
+        order_warehouses = await resolve_order_warehouses(order_ids_by_account, self.db)
+        groups = group_by_account_and_warehouse(order_ids_by_account, order_warehouses)
+
+        if not groups:
+            raise HTTPException(
+                status_code=502,
+                detail="Не удалось определить склад ни у одного заказа — поставки не создаются"
+            )
+
+        undetected = sum(len(ids) for ids in order_ids_by_account.values()) - sum(len(v) for v in groups.values())
+        if undetected:
+            logger.error(f"У {undetected} заказов не определён склад, они не попадут в поставки")
+
+        marker_needed = needs_warehouse_marker(groups)
+        warehouse_names = await load_warehouse_names(self.db, {account for account, _ in groups})
+        wb_tokens = get_wb_tokens()
+
+        supply_by_order: Dict[int, str] = {}
+        created_supplies: List[Tuple[str, str]] = []
+
+        for (account, warehouse_id), order_ids in groups.items():
+            name = (supply_name_with_warehouse(supply_name, warehouse_id, warehouse_names)
+                    if marker_needed.get(account) else supply_name)
+
+            create_response = await Supplies(account, wb_tokens[account]).create_supply(name)
+
+            if create_response.get("errors"):
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Ошибка создания поставки для {account} (склад {warehouse_id}): "
+                           f"{create_response['errors']}"
+                )
+
+            new_supply_id = create_response.get("id")
+            if not new_supply_id:
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Не получен ID новой поставки для {account} (склад {warehouse_id})"
+                )
+
+            supply_by_order.update({order_id: new_supply_id for order_id in order_ids})
+            created_supplies.append((account, new_supply_id))
+            logger.info(
+                f"Создана поставка {new_supply_id} '{name}' для кабинета {account}, "
+                f"склад {warehouse_id} ({len(order_ids)} заказов)"
+            )
+
+        return supply_by_order, created_supplies
+
     @staticmethod
     def _get_images(qr_codes: Dict[str, Any]) -> str:
         """Вертикальное объединение QR-кодов с разделителем 5мм."""
@@ -3478,43 +3871,24 @@ class SuppliesService:
                 account = order["account"]
                 orders_by_account[account].append(order)
 
-            new_supplies_map = {}
-            wb_tokens = get_wb_tokens()
+            timestamp = datetime.now().strftime("%d.%m.%Y_%H:%M")
+            supply_name = f"Факт_{target_article}_{timestamp}_{user.get('username', 'auto')}"
 
-            for account, orders in orders_by_account.items():
-                timestamp = datetime.now().strftime("%d.%m.%Y_%H:%M")
-                supply_name = f"Факт_{target_article}_{timestamp}_{user.get('username', 'auto')}"
-
-                logger.info(f"Создание черновой поставки '{supply_name}' для {account}")
-
-                supplies_api = Supplies(account, wb_tokens[account])
-                create_response = await supplies_api.create_supply(supply_name)
-
-                if create_response.get("errors"):
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Ошибка создания поставки для {account}: {create_response['errors']}"
-                    )
-
-                new_supply_id = create_response.get("id")
-                if not new_supply_id:
-                    raise HTTPException(
-                        status_code=500,
-                        detail=f"Не получен ID новой поставки для {account}"
-                    )
-
-                logger.info(f"Создана черновая поставка {new_supply_id} для {account}")
-                new_supplies_map[account] = new_supply_id
+            # По поставке на каждый склад: WB не примет в одну поставку
+            # задания с разных складов
+            supply_by_order, created_supplies = await self._create_supplies_split_by_warehouse(
+                selected_orders, supply_name
+            )
+            new_supply_ids = [supply_id for _, supply_id in created_supplies]
 
             # 2. Получаем стикеры ДО перемещения заказов
             logger.info(f"=== ПОЛУЧЕНИЕ СТИКЕРОВ ДЛЯ {len(selected_orders)} ЗАКАЗОВ ===")
 
             orders_by_supply = defaultdict(list)
             for order in selected_orders:
-                account = order["account"]
-                if account in new_supplies_map:
-                    new_supply_id = new_supplies_map[account]
-                    orders_by_supply[(account, new_supply_id)].append(order)
+                new_supply_id = supply_by_order.get(order["order_id"])
+                if new_supply_id:
+                    orders_by_supply[(order["account"], new_supply_id)].append(order)
 
             supplies_list = []
             for (account, supply_id), orders in orders_by_supply.items():
@@ -3581,7 +3955,7 @@ class SuppliesService:
                         f"Невозможно выполнить фактическую отгрузку: "
                         f"ни один из {len(selected_orders)} заказов не получил стикеры от WB API. "
                         f"Возможные причины: заказы больше не в статусе 'confirm', проблемы с WB API. "
-                        f"Черновые поставки {list(new_supplies_map.values())} будут автоматически удалены."
+                        f"Черновые поставки {new_supply_ids} будут автоматически удалены."
                     )
                 )
 
@@ -3597,27 +3971,31 @@ class SuppliesService:
             # 6. Перемещаем ТОЛЬКО заказы со стикерами
             logger.info(f"=== ПЕРЕМЕЩЕНИЕ ЗАКАЗОВ СО СТИКЕРАМИ В ПОСТАВКИ ===")
             for account, orders in orders_by_account.items():
-                if account not in new_supplies_map:
-                    continue
-
-                supply_id = new_supplies_map[account]
                 supplies_api = Supplies(account, wb_tokens[account])
 
                 # Фильтруем только заказы со стикерами для этого аккаунта
-                orders_to_move = [o for o in orders if o['order_id'] in received_order_ids]
+                orders_to_move = [o for o in orders
+                                  if o['order_id'] in received_order_ids and o['order_id'] in supply_by_order]
 
-                logger.info(f"Перемещение {len(orders_to_move)} заказов в поставку {supply_id} ({account})")
+                logger.info(f"Перемещение {len(orders_to_move)} заказов в поставки кабинета {account}")
 
                 for order in orders_to_move:
                     order_id = order["order_id"]
-                    await supplies_api.add_order_to_supply(supply_id, order_id)
+                    supply_id = supply_by_order[order_id]
+                    move_result = await supplies_api.add_order_to_supply(supply_id, order_id)
+                    if isinstance(move_result, dict) and move_result.get("error"):
+                        raise HTTPException(
+                            status_code=500,
+                            detail=f"Не удалось переместить заказ {order_id} в поставку {supply_id} "
+                                   f"({account}): {move_result['error']}"
+                        )
                     logger.debug(f"Заказ {order_id} перемещен в поставку {supply_id}")
 
             # 7. Переводим новые поставки в статус доставки
-            await self._deliver_new_supplies(new_supplies_map)
+            await self._deliver_new_supplies(created_supplies)
 
             # 8. Обновляем данные заказов с новыми supply_id (ТОЛЬКО orders_with_stickers!)
-            updated_selected_orders = self._update_orders_with_new_supplies(orders_with_stickers, new_supplies_map)
+            updated_selected_orders = self._update_orders_with_new_supplies(orders_with_stickers, supply_by_order)
             updated_grouped_orders = self.group_selected_orders_by_supply(updated_selected_orders)
 
             # 9. Подготавливаем данные для 1C и shipment_goods
@@ -3662,7 +4040,7 @@ class SuppliesService:
             #   - Риску повторной фиктивной доставки/отгрузки
             #   - Двойному списанию резерва
             #   - Путанице для операторов (реальные поставки в списке висячих)
-            logger.info(f"Фактические поставки {list(new_supplies_map.values())} НЕ сохраняются как висячие (уже реально отгружены)")
+            logger.info(f"Фактические поставки {new_supply_ids} НЕ сохраняются как висячие (уже реально отгружены)")
 
             # 12. Отправляем в 1C (БЕЗ повторной отправки в shipment API)
             integration_result, success = await self._process_shipment(updated_grouped_orders, delivery_supplies,
@@ -3695,13 +4073,13 @@ class SuppliesService:
                 "qr_codes": pdf_stickers,
                 "integration_result": integration_result,
                 "shipment_result": success,
-                "new_supplies": list(new_supplies_map.values())
+                "new_supplies": new_supply_ids
             }
 
             logger.info(
                 f"Отгрузка фактического количества завершена: {len(orders_with_stickers)} заказов отгружено, "
                 f"{len(orders_without_stickers)} без стикеров пропущено, "
-                f"создано {len(new_supplies_map)} новых поставок"
+                f"создано {len(new_supply_ids)} новых поставок"
             )
             return response_data
 
@@ -3711,84 +4089,82 @@ class SuppliesService:
             logger.error(f"Неожиданная ошибка при отгрузке фактического количества: {str(e)}")
             raise HTTPException(status_code=500, detail=f"Внутренняя ошибка сервера: {str(e)}")
 
-    async def _create_and_transfer_orders(self, selected_orders: List[dict], target_article: str, user: dict) -> Dict[
-        str, str]:
+    async def _create_and_transfer_orders(self, selected_orders: List[dict], target_article: str,
+                                          user: dict) -> Dict[int, str]:
         """
         Создает новые поставки и перемещает в них заказы.
-        Возвращает маппинг account -> new_supply_id
+
+        Поставки разделяются по складам: WB не принимает в одну поставку задания
+        с разных складов.
+
+        Returns:
+            Dict[int, str]: {id заказа: id поставки, в которую он перемещён}
         """
         logger.info(f"Создание новых поставок для артикула {target_article}")
 
-        # Группируем заказы по аккаунтам
-        orders_by_account = defaultdict(list)
-        for order in selected_orders:
-            account = order["account"]
-            orders_by_account[account].append(order)
+        timestamp = datetime.now().strftime("%d.%m.%Y_%H:%M")
+        supply_name = f"Факт_{target_article}_{timestamp}_{user.get('username', 'auto')}"
 
-        new_supplies_map = {}
+        supply_by_order, _ = await self._create_supplies_split_by_warehouse(selected_orders, supply_name)
+
         wb_tokens = get_wb_tokens()
+        for order in selected_orders:
+            order_id = order["order_id"]
+            supply_id = supply_by_order.get(order_id)
+            if not supply_id:
+                continue
 
-        for account, orders in orders_by_account.items():
-            # Создаем имя поставки
-            timestamp = datetime.now().strftime("%d.%m.%Y_%H:%M")
-            supply_name = f"Факт_{target_article}_{timestamp}_{user.get('username', 'auto')}"
+            account = order["account"]
+            transfer_response = await Supplies(account, wb_tokens[account]).add_order_to_supply(
+                supply_id, order_id
+            )
+            if isinstance(transfer_response, dict) and transfer_response.get("error"):
+                raise HTTPException(
+                    status_code=500,
+                    detail=f"Не удалось переместить заказ {order_id} в поставку {supply_id} "
+                           f"({account}): {transfer_response['error']}"
+                )
+            logger.debug(f"Заказ {order_id} перемещен в поставку {supply_id}")
 
-            logger.info(f"Создание поставки '{supply_name}' для аккаунта {account} с {len(orders)} заказами")
+        return supply_by_order
 
-            # Создаем поставку
-            supplies_api = Supplies(account, wb_tokens[account])
-            create_response = await supplies_api.create_supply(supply_name)
-
-            if create_response.get("errors"):
-                raise HTTPException(status_code=500,
-                                    detail=f"Ошибка создания поставки для {account}: {create_response['errors']}")
-
-            new_supply_id = create_response.get("id")
-            if not new_supply_id:
-                raise HTTPException(status_code=500, detail=f"Не получен ID новой поставки для аккаунта {account}")
-
-            logger.info(f"Создана поставка {new_supply_id} для аккаунта {account}")
-
-            # Перемещаем заказы
-            for order in orders:
-                order_id = order["order_id"]
-                transfer_response = await supplies_api.add_order_to_supply(new_supply_id, order_id)
-
-                logger.debug(f"Заказ {order_id} перемещен в поставку {new_supply_id}")
-
-            new_supplies_map[account] = new_supply_id
-
-        return new_supplies_map
-
-    async def _deliver_new_supplies(self, new_supplies_map: Dict[str, str]):
+    async def _deliver_new_supplies(self, created_supplies: List[Tuple[str, str]]):
         """
         Переводит новые поставки в статус доставки.
+
+        Args:
+            created_supplies: [(кабинет, id поставки)] — у кабинета их может быть
+                несколько, по одной на склад
         """
-        logger.info(f"Перевод {len(new_supplies_map)} новых поставок в статус доставки")
+        logger.info(f"Перевод {len(created_supplies)} новых поставок в статус доставки")
 
         wb_tokens = get_wb_tokens()
 
-        for account, supply_id in new_supplies_map.items():
+        for account, supply_id in created_supplies:
             supplies_api = Supplies(account, wb_tokens[account])
             await supplies_api.deliver_supply(supply_id)
 
             logger.info(f"Поставка {supply_id} переведена в статус доставки")
 
-    def _update_orders_with_new_supplies(self, selected_orders: List[dict], new_supplies_map: Dict[str, str]) -> List[
-        dict]:
+    def _update_orders_with_new_supplies(self, selected_orders: List[dict],
+                                         supply_by_order: Dict[int, str]) -> List[dict]:
         """
-        Обновляет заказы с новыми supply_id и сохраняет исходную висячую поставку.
+        Обновляет заказы новыми supply_id и сохраняет исходную висячую поставку.
+
+        Args:
+            selected_orders: Заказы для обновления
+            supply_by_order: {id заказа: id новой поставки} — у заказов одного
+                кабинета поставки могут быть разными, если склады разные
         """
         updated_orders = []
 
         for order in selected_orders:
-            account = order["account"]
-            if account in new_supplies_map:
+            new_supply_id = supply_by_order.get(order["order_id"])
+            if new_supply_id:
                 updated_order = order.copy()
                 # Сохраняем исходную висячую поставку перед заменой
                 updated_order["original_hanging_supply_id"] = updated_order.get("supply_id")
-                # Обновляем supply_id на новую поставку
-                updated_order["supply_id"] = new_supplies_map[account]
+                updated_order["supply_id"] = new_supply_id
                 updated_orders.append(updated_order)
             else:
                 updated_orders.append(order)  # Fallback
@@ -4047,13 +4423,14 @@ class SuppliesService:
         else:
             logger.warning("Нет данных для отправки в shipment API после фильтрации")
 
-    async def _generate_pdf_stickers_for_new_supplies(self, new_supplies_map: Dict[str, str], target_article: str,
+    async def _generate_pdf_stickers_for_new_supplies(self, created_supplies: List[Tuple[str, str]],
+                                                      target_article: str,
                                                       updated_selected_orders: List[dict]) -> str:
         """
         Генерирует PDF со стикерами для новых поставок, переиспользуя логику из роутера.
         
         Args:
-            new_supplies_map: Маппинг account -> new_supply_id
+            created_supplies: [(кабинет, id поставки)] — созданные поставки
             target_article: Артикул (wild) для всех заказов
             updated_selected_orders: Обновленные заказы с новыми supply_id
             
@@ -4069,7 +4446,7 @@ class SuppliesService:
             account = order["account"]
 
             # Проверяем, что это новая поставка
-            if account in new_supplies_map and new_supplies_map[account] == supply_id:
+            if (account, supply_id) in created_supplies:
                 supplies_data[supply_id].append({
                     "account": account,
                     "order_id": order["order_id"]
@@ -4228,13 +4605,8 @@ class SuppliesService:
             if not png_images:
                 raise ValueError("No valid stickers found for any of the provided supplies")
 
-            # Combine PNG images vertically
-            combined_image = self._combine_png_images_vertically(png_images)
-
-            # Convert combined image back to BytesIO
-            output_buffer = BytesIO()
-            combined_image.save(output_buffer, format='PNG')
-            output_buffer.seek(0)
+            # Склейка изображений — CPU-bound, выполняем в пуле потоков
+            output_buffer = await run_blocking(self._combine_png_images_vertically, png_images)
 
             logger.info(f"Successfully combined {len(png_images)} stickers for supplies: {successful_supplies}")
             return output_buffer
@@ -4244,39 +4616,44 @@ class SuppliesService:
         except Exception as e:
             raise Exception(f"Multiple stickers error: {str(e)}")
 
-    def _combine_png_images_vertically(self, png_data_list: List[bytes]) -> Image.Image:
+    @staticmethod
+    def _combine_png_images_vertically(png_data_list: List[bytes]) -> BytesIO:
         """
-        Combine multiple PNG images vertically into a single image.
+        Склеивает PNG-изображения по вертикали в один буфер.
 
         Args:
-            png_data_list: List of PNG image data as bytes
+            png_data_list: Список PNG-изображений в виде байтов
 
         Returns:
-            PIL.Image: Combined image
+            BytesIO: Буфер с итоговым PNG
         """
         try:
-            # Open all images
             images = [Image.open(BytesIO(png_data)) for png_data in png_data_list]
 
-            # Calculate total height and max width
             total_height = sum(img.height for img in images)
             max_width = max(img.width for img in images)
 
-            # Create new image with combined dimensions
             combined_image = Image.new('RGB', (max_width, total_height), 'white')
 
-            # Paste images one by one
             y_offset = 0
             for img in images:
-                # Center the image horizontally if it's narrower than max_width
+                # Центрируем изображение по горизонтали, если оно уже максимальной ширины
                 x_offset = (max_width - img.width) // 2
                 combined_image.paste(img, (x_offset, y_offset))
                 y_offset += img.height
 
-            return combined_image
+            output_buffer = BytesIO()
+            combined_image.save(output_buffer, format='PNG')
+            output_buffer.seek(0)
+
+            for img in images:
+                img.close()
+            combined_image.close()
+
+            return output_buffer
 
         except Exception as e:
-            logger.error(f"Error combining PNG images: {e}")
+            logger.error(f"Ошибка склейки PNG-изображений: {e}")
             raise Exception(f"Image combination error: {str(e)}")
 
     async def shipment_fictitious_supplies_with_quantity(self, supplies: Dict[str, str],
@@ -4295,7 +4672,6 @@ class SuppliesService:
         Returns:
             Dict[str, Any]: Результат операции
         """
-        start_time = time.time()
         logger.info(f"Начало фиктивной отгрузки {len(supplies)} поставок с количеством {shipped_quantity}")
 
         # 1. Получаем заказы напрямую из WB API (без метаданных поставок)
@@ -4303,37 +4679,35 @@ class SuppliesService:
 
         # 2. Получаем уже фиктивно отгруженные order_id из БД
         hanging_supplies = HangingSupplies(self.db)
-        fictitious_shipped_ids = await hanging_supplies.get_fictitious_shipped_order_ids_batch(supplies)
+        fictitious_shipped_ids = await hanging_supplies.get_fictitious_shipped_order_ids_batch(supplies.items())
 
         # 3. Фильтруем доступные заказы (упрощенная логика)
         available_orders = await self._filter_and_sort_orders(all_orders, fictitious_shipped_ids)
 
-        # 4. Валидация и автокоррекция количества
-        if len(available_orders) == 0:
-            # Критическая ошибка - нет доступных заказов для отгрузки
-            canceled_count = len(all_orders) - len(available_orders)
-            raise HTTPException(
-                status_code=400,
-                detail=f"Нет доступных заказов для отгрузки. "
-                       f"Всего заказов: {len(all_orders)}, "
-                       f"отменено/уже отгружено: {canceled_count}"
-            )
-
-        if len(available_orders) < shipped_quantity:
-            # Автокоррекция: отгружаем максимум доступных заказов
-            shipped_quantity = len(available_orders)
-            canceled_count = len(all_orders) - len(available_orders)
-
-            original_quantity = shipped_quantity
-            logger.warning(
-                f"⚠️ АВТОКОРРЕКЦИЯ КОЛИЧЕСТВА: запрошено отгрузить {original_quantity} заказов, "
-                f"но доступно только {shipped_quantity}. "
-                f"Причина: {canceled_count} заказов отменены или уже отгружены. "
-                f"Будет отгружено {shipped_quantity} заказов."
-            )
-
-        # 5. Выбираем заказы по количеству (старые сначала)
-        selected_orders = await self._select_orders_by_quantity(available_orders, shipped_quantity)
+        reprinting = not available_orders
+        if reprinting:
+            current_order_keys = {(order['supply_id'], order['account'], order['id']) for order in all_orders}
+            shipped_order_keys = {
+                (supply_id, account, order_id)
+                for (supply_id, account), order_ids in fictitious_shipped_ids.items()
+                for order_id in order_ids
+            }
+            if (
+                len(all_orders) != shipped_quantity
+                or len(current_order_keys) != shipped_quantity
+                or current_order_keys != shipped_order_keys
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Нет доступных заказов для отгрузки. Всего заказов: {len(all_orders)}, "
+                           f"отменено/уже отгружено: {len(all_orders)}",
+                )
+            selected_orders = all_orders
+            logger.info(f"Повторная печать стикеров для {len(selected_orders)} отгруженных заказов")
+        else:
+            if len(available_orders) < shipped_quantity:
+                logger.warning(f"Запрошено отгрузить {shipped_quantity} заказов, доступно {len(available_orders)}")
+            selected_orders = await self._select_orders_by_quantity(available_orders, shipped_quantity)
 
         # 5.5. Генерируем стикеры для выбранных заказов
         logger.info(f"Запрос стикеров для {len(selected_orders)} выбранных заказов")
@@ -4342,11 +4716,13 @@ class SuppliesService:
         stickers_grouped = self.group_result(stickers_raw)
 
         # 5.6. Извлекаем список order_ids которые РЕАЛЬНО получили стикеры от WB API
-        received_order_ids = set()
-        for account_data in stickers_grouped.values():
-            for supply_data in account_data.values():
-                received_ids = supply_data.get('_received_order_ids', [])
-                received_order_ids.update(received_ids)
+        received_order_ids = {
+            sticker['orderId']
+            for account_data in stickers_grouped.values()
+            for supply_data in account_data.values()
+            for sticker in supply_data.get('stickers', [])
+            if sticker.get('orderId') is not None and sticker.get('file')
+        }
 
         logger.info(
             f"Стикеры получены: {len(received_order_ids)} из {len(selected_orders)} заказов"
@@ -4363,6 +4739,10 @@ class SuppliesService:
             order for order in selected_orders
             if order['id'] not in received_order_ids
         ]
+
+        if reprinting and orders_without_stickers:
+            missing_ids = [order['id'] for order in orders_without_stickers]
+            raise HTTPException(status_code=502, detail=f"wb не вернул стикеры для заказов: {missing_ids}")
 
         # 5.8. Обработка случаев когда стикеры не получены
         if not orders_with_stickers:
@@ -4403,6 +4783,9 @@ class SuppliesService:
                 )
             )
 
+        if reprinting:
+            return {"stickers_pdf": stickers_pdf}
+
         # 6. Отправка данных в shipment_of_goods и 1C - ТОЛЬКО заказы со стикерами
         # author для 1C берется из user (JWT), operator для БД из запроса
         await self._send_shipment_data_to_external_systems(
@@ -4441,8 +4824,8 @@ class SuppliesService:
             hanging_supply = await hanging_supplies_model.get_hanging_supply_by_id(supply_id, account)
             is_fictitious_delivered = hanging_supply.get('is_fictitious_delivered', False) if hanging_supply else False
 
-            # 2. Получаем заказы из WB API
-            orders_data = await Supplies(account, get_wb_tokens()[account]).get_supply_orders(supply_id)
+            # 2. Получаем заказы (оптимизировано через БД)
+            orders_data = await Supplies(account, get_wb_tokens()[account]).get_supply_orders(supply_id, db=self.db)
             orders = orders_data.get(account, {supply_id: {'orders': []}}).get(supply_id).get('orders', [])
 
             # 3. ВАЛИДАЦИЯ: Блокируем операцию если поставка фиктивно доставлена, но WB API не вернул заказы
@@ -4466,7 +4849,7 @@ class SuppliesService:
         return all_orders
 
     async def _filter_and_sort_orders(self, all_orders: List[Dict],
-                                      fictitious_shipped_ids: Dict[Tuple[str, str], List[int]]) -> List[Dict]:
+                                      fictitious_shipped_ids: Dict[Tuple[str, str], Set[int]]) -> List[Dict]:
         """
         Фильтрует и сортирует заказы.
 
@@ -4511,7 +4894,7 @@ class SuppliesService:
             account = order['account']
             order_id = order['id']
             shipped_key = (supply_id, account)
-            shipped_ids = set(fictitious_shipped_ids.get(shipped_key, []))
+            shipped_ids = fictitious_shipped_ids.get(shipped_key, set())
 
             # Проверка 1: Заказ уже был фиктивно отгружен?
             if order_id in shipped_ids:
@@ -4745,35 +5128,6 @@ class SuppliesService:
                 )
                 logger.info(f"Сохранено {len(order_ids)} фиктивно отгруженных заказов для поставки {supply_id} ({account})")
 
-    async def generate_stickers_for_selected_orders(self, selected_orders: List[Dict], 
-                                                   supplies: Dict[str, str]) -> BytesIO:
-        """
-        Генерирует PDF стикеры для выбранных заказов фиктивной отгрузки.
-        
-        Args:
-            selected_orders: Заказы из shipment_fictitious_supplies_with_quantity
-            supplies: Словарь {supply_id: account}
-            
-        Returns:
-            BytesIO: PDF файл со стикерами
-        """
-        logger.info(f"Генерация стикеров для {len(selected_orders)} фиктивно отгружаемых заказов")
-        
-        # 1. Преобразуем selected_orders в формат SupplyIdBodySchema
-        supply_ids = self._convert_selected_orders_to_supply_schema(selected_orders, supplies)
-        
-        # 2. Используем СУЩЕСТВУЮЩУЮ цепочку методов
-        stickers: Dict[str, Dict] = self.group_result(await self.get_stickers(supply_ids))
-        self.union_results_stickers(supply_ids, stickers) 
-        grouped_stickers = await self.group_orders_to_wild(supply_ids)
-        
-        # 3. Генерируем PDF через существующий метод
-        from src.service.service_pdf import collect_images_sticker_to_pdf
-        pdf_buffer = await collect_images_sticker_to_pdf(grouped_stickers)
-        
-        logger.info(f"PDF стикеры сгенерированы для {len(grouped_stickers)} wild-кодов")
-        return pdf_buffer
-
     def _convert_selected_orders_to_supply_schema(self, selected_orders: List[Dict], 
                                                  supplies: Dict[str, str]) -> SupplyIdBodySchema:
         """
@@ -4812,3 +5166,115 @@ class SuppliesService:
             ))
         
         return SupplyIdBodySchema(supplies=supplies_list)
+
+    # ==================== МЕТОДЫ ДЛЯ ПЕРЕМЕЩЕНИЯ ПО QR-КОДАМ ====================
+
+    def _create_empty_qr_result(self, message: str, not_found_qrs: List[str] = None) -> Dict[str, Any]:
+        """
+        Создает результат для случая отсутствия заказов (версия для QR).
+
+        Args:
+            message: Сообщение об ошибке
+            not_found_qrs: Список ненайденных QR-кодов
+
+        Returns:
+            Dict[str, Any]: Результат с нулевой статистикой
+        """
+        return {
+            "success": False,
+            "message": message,
+            "removed_order_ids": [],
+            "processed_supplies": 0,
+            "processed_wilds": 0,
+            # Статистика (все нули для пустого результата)
+            "total_orders": 0,
+            "successful_count": 0,
+            "invalid_status_count": 0,
+            "blocked_but_shipped_count": 0,
+            "failed_movement_count": 0,
+            "total_failed_count": 0,
+            # QR-специфичные поля
+            "total_qr_codes": len(not_found_qrs) if not_found_qrs else 0,
+            "not_found_qr_codes": not_found_qrs or [],
+            "invalid_status_details": []
+        }
+
+    async def move_orders_by_qr_implementation(
+        self,
+        request_data,
+        user: dict
+    ) -> Dict[str, Any]:
+        """
+        Перемещение заказов по QR-кодам.
+
+        ЛОГИКА ИДЕНТИЧНА move_orders_between_supplies_implementation,
+        но вместо автоотбора по remove_count — явные order_ids из QR.
+
+        Args:
+            request_data: MoveOrdersByQRRequest с QR-кодами
+            user: Данные пользователя
+
+        Returns:
+            Dict[str, Any]: Результат операции перемещения
+        """
+        from src.models.qr_scan_db import QRScanDB
+
+        logger.info(
+            f"Начало перемещения заказов по QR от пользователя {user.get('username', 'unknown')}: "
+            f"{len(request_data.qr_codes)} QR-кодов"
+        )
+
+        # 1. Резолвим QR-коды и получаем полные данные заказов (один метод вместо двух)
+        qr_scan_db = QRScanDB(self.db)
+        orders_data, not_found_qrs = await qr_scan_db.fetch_orders_by_qr_codes(
+            request_data.qr_codes
+        )
+
+        if not orders_data:
+            logger.warning("Не найдено ни одного заказа по QR-кодам")
+            return self._create_empty_qr_result(
+                "Не найдено ни одного заказа по переданным QR-кодам",
+                not_found_qrs
+            )
+
+        logger.info(f"Всего отобрано {len(orders_data)} заказов для перемещения")
+
+        # 3. Группируем по (wild_code, account) для создания поставок
+        participating_combinations = set()
+        for order in orders_data:
+            participating_combinations.add((order['wild_code'], order['account']))
+
+        logger.info(f"Участвующие комбинации (wild, account): {participating_combinations}")
+
+        # 4. Создание целевых поставок (ИСПОЛЬЗУЕМ СУЩЕСТВУЮЩИЙ МЕТОД)
+        supply_by_order = await self._create_target_supplies(
+            orders_data, request_data, user)
+
+        # 5. Выполнение перемещения заказов с валидацией (ИСПОЛЬЗУЕМ СУЩЕСТВУЮЩИЙ МЕТОД)
+        moved_order_ids, invalid_status_orders, failed_movement_orders = await self._execute_orders_move(
+            orders_data, supply_by_order)
+
+        # 6. Отправка данных во внешние системы (ИСПОЛЬЗУЕМ СУЩЕСТВУЮЩИЙ МЕТОД)
+        shipment_success, blocked_prepared_count = await self._process_external_systems_integration(
+            request_data, orders_data, moved_order_ids, supply_by_order, user,
+            invalid_status_orders, failed_movement_orders)
+
+        # 7. Формирование результата (ИСПОЛЬЗУЕМ СУЩЕСТВУЮЩИЙ МЕТОД)
+        result = self._create_success_result(
+            moved_order_ids, supply_by_order, orders_data,
+            invalid_status_orders, failed_movement_orders,
+            request_data.move_to_final, shipment_success, blocked_prepared_count)
+
+        # 8. Добавляем QR-специфичные поля
+        result['total_qr_codes'] = len(request_data.qr_codes)
+        result['not_found_qr_codes'] = not_found_qrs
+        result['invalid_status_details'] = []  # Детали валидации уже в invalid_status_orders
+
+        logger.info(
+            f"Перемещение по QR завершено: "
+            f"успешно {result['successful_count']}, "
+            f"не найдено QR {len(not_found_qrs)}, "
+            f"невалидный статус {result['invalid_status_count']}"
+        )
+
+        return result
